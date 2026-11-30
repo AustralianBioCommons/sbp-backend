@@ -66,22 +66,14 @@ class FastaSizeMultiplier(BaseModel):
     multiplier: int = Field(..., ge=1)
 
 
-# Cost multipliers by size for bulk prediction
-BULK_PREDICTION_SIZE_MULTIPLIERS: tuple[FastaSizeMultiplier, ...] = (
-    FastaSizeMultiplier(minLength=1, maxLength=1000, multiplier=1),
-    FastaSizeMultiplier(minLength=1001, maxLength=1999, multiplier=4),
-    FastaSizeMultiplier(minLength=2000, maxLength=2999, multiplier=10),
-    FastaSizeMultiplier(minLength=3000, maxLength=4000, multiplier=16),
-)
-
-# Cost multipliers by size for interaction screening: different per tool
-BOLTZ_INTERACTION_MULTIPLIERS: tuple[FastaSizeMultiplier, ...] = (
+# Cost multipliers by size for interaction screening and bulk prediction: different per tool
+BOLTZ_MULTIPLIERS: tuple[FastaSizeMultiplier, ...] = (
     FastaSizeMultiplier(minLength=1, maxLength=1000, multiplier=1),
     FastaSizeMultiplier(minLength=1001, maxLength=2000, multiplier=3),
     FastaSizeMultiplier(minLength=2001, maxLength=3000, multiplier=5),
     FastaSizeMultiplier(minLength=3001, maxLength=4000, multiplier=9),
 )
-COLABFOLD_INTERACTION_MULTIPLIERS: tuple[FastaSizeMultiplier, ...] = (
+COLABFOLD_MULTIPLIERS: tuple[FastaSizeMultiplier, ...] = (
     FastaSizeMultiplier(minLength=1, maxLength=1000, multiplier=3),
     FastaSizeMultiplier(minLength=1001, maxLength=2000, multiplier=10),
     FastaSizeMultiplier(minLength=2001, maxLength=3000, multiplier=20),
@@ -93,7 +85,8 @@ class WorkflowCreditConfig(BaseModel):
     """Credit-cost rules for a single workflow category.
 
     basis describes which quantities are used in the cost calculation.
-    Interaction screening sums ``toolSizeMultipliers`` by combined pair length.
+    Bulk prediction sums ``toolSizeMultipliers`` by FASTA entry length;
+    interaction screening uses combined query–target pair lengths.
     """
 
     category: WorkflowName = Field(..., description="Workflow category slug, e.g. 'de-novo-design'")
@@ -104,11 +97,7 @@ class WorkflowCreditConfig(BaseModel):
     )
     toolSizeMultipliers: dict[WorkflowTool, tuple[FastaSizeMultiplier, ...]] = Field(
         default_factory=dict,
-        description="Size range multipliers for combined pair lengths, per tool",
-    )
-    sizeMultipliers: tuple[FastaSizeMultiplier, ...] = Field(
-        default=(),
-        description="Size ranges for fasta_size_per_entry;",
+        description="Size range multipliers for entry or combined pair lengths, per tool",
     )
 
 
@@ -137,16 +126,18 @@ _WORKFLOW_CREDIT_CONFIGS: tuple[WorkflowCreditConfig, ...] = (
         category="bulk-prediction",
         displayName="Bulk Prediction",
         basis=CreditBasis.FASTA_SIZE_PER_ENTRY,
-        toolMultipliers={"boltz": 1, "colabfold": 3},
-        sizeMultipliers=BULK_PREDICTION_SIZE_MULTIPLIERS,
+        toolSizeMultipliers={
+            "boltz": BOLTZ_MULTIPLIERS,
+            "colabfold": COLABFOLD_MULTIPLIERS,
+        },
     ),
     WorkflowCreditConfig(
         category="interaction-screening",
         displayName="Interaction Screening",
         basis=CreditBasis.FASTA_SIZE_PER_PAIR,
         toolSizeMultipliers={
-            "boltz": BOLTZ_INTERACTION_MULTIPLIERS,
-            "colabfold": COLABFOLD_INTERACTION_MULTIPLIERS,
+            "boltz": BOLTZ_MULTIPLIERS,
+            "colabfold": COLABFOLD_MULTIPLIERS,
         },
     ),
 )
@@ -227,11 +218,15 @@ def launch_credit_cost(
     if cat == "bulk-prediction":
         if wisps_input_info is None or not wisps_input_info.fasta_entry_lengths:
             return None
-        quantity = sum(
-            get_sequence_size_multiplier(length, BULK_PREDICTION_SIZE_MULTIPLIERS)
+        bands = _CONFIGS_BY_CATEGORY["bulk-prediction"].toolSizeMultipliers.get(
+            cast(WorkflowTool, tool.strip().lower())
+        )
+        if not bands:
+            return None
+        return sum(
+            get_sequence_size_multiplier(length, bands)
             for length in wisps_input_info.fasta_entry_lengths
         )
-        return compute_cost(cat, tool, quantity)
     if cat == "interaction-screening":
         if wisps_input_info is None:
             return None
