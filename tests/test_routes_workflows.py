@@ -1329,13 +1329,7 @@ def test_get_workflow_credits_multipliers_match_spec(client: TestClient):
 
     bulk = by_category["bulk-prediction"]
     assert bulk["basis"] == CreditBasis.FASTA_SIZE_PER_ENTRY.value
-    assert bulk["toolMultipliers"] == {"boltz": 1, "colabfold": 3}
-    assert bulk["sizeMultipliers"] == [
-        {"minLength": 1, "maxLength": 1000, "multiplier": 1},
-        {"minLength": 1001, "maxLength": 1999, "multiplier": 4},
-        {"minLength": 2000, "maxLength": 2999, "multiplier": 10},
-        {"minLength": 3000, "maxLength": 4000, "multiplier": 16},
-    ]
+    assert bulk["toolMultipliers"] == {}
 
     screening = by_category["interaction-screening"]
     assert screening["basis"] == CreditBasis.FASTA_SIZE_PER_PAIR.value
@@ -1354,6 +1348,7 @@ def test_get_workflow_credits_multipliers_match_spec(client: TestClient):
             {"minLength": 3001, "maxLength": 4000, "multiplier": 50},
         ],
     }
+    assert bulk["toolSizeMultipliers"] == screening["toolSizeMultipliers"]
 
 
 # ── Server-side credit deduction at launch ───────────────────────────────────
@@ -1570,12 +1565,12 @@ def test_launch_bulk_prediction_stages_single_multi_fasta(
         (
             "boltz",
             ">short\n" + "A" * 800 + "\n>complex\n" + "A" * 800 + ":\n" + "C" * 700 + "\n",
-            5,
+            4,
         ),
         (
             "colabfold",
             ">short\n" + "A" * 800 + "\n>complex\n" + "A" * 800 + ":\n" + "C" * 700 + "\n",
-            15,
+            13,
         ),
     ],
 )
@@ -1631,7 +1626,7 @@ def test_launch_bulk_prediction_deducts_credits_when_enabled(
 @pytest.mark.parametrize(
     ("fasta_text", "balance", "expected_status"),
     [
-        (">complex\n" + "A" * 800 + ":" + "C" * 700, 3, 402),
+        (">complex\n" + "A" * 800 + ":" + "C" * 700, 2, 402),
         (">oversize\n" + "A" * 4001, 100, 422),
         (">empty\n", 100, 422),
         ("", 100, 422),
