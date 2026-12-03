@@ -9,7 +9,7 @@ from uuid import UUID
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from ...config import Settings, get_settings
@@ -25,7 +25,6 @@ from ...services.results_utils import (
     OutputCategory,
     _format_attachment_content_disposition,
     format_log_entries,
-    get_all_downloads_zipped,
     get_category_downloads_zipped,
     get_prediction_downloads_zipped,
     get_result_output_downloads,
@@ -33,11 +32,12 @@ from ...services.results_utils import (
     get_result_snapshot_downloads,
     read_result_output_file,
     resolve_run_form_data,
+    write_all_results_to_zip,
 )
 from ...services.s3 import S3ConfigurationError, S3ServiceError
 from ...services.seqera_client import get_workflow_logs_raw
 from ...services.seqera_errors import SeqeraAPIError
-from ..dependencies import get_current_user_id, get_db
+from ..dependencies import get_current_user_id, get_db, get_temp_file_path
 
 router = APIRouter(tags=["results"], dependencies=[Depends(get_current_user_id)])
 
@@ -232,12 +232,13 @@ async def get_result_file(
     )
 
 
-@router.get("/{run_id}/download-all", response_class=StreamingResponse)
+@router.get("/{run_id}/download-all", response_class=FileResponse)
 async def get_result_download_all(
     run_id: str,
     current_user_id: UUID = Depends(get_current_user_id),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    zip_path: Path = Depends(get_temp_file_path, scope="request"),
 ):
     owned_run = get_owned_run_by_id(db, current_user_id, run_id)
     if not owned_run:
@@ -245,13 +246,16 @@ async def get_result_download_all(
     raise_if_results_syncing_for_download(owned_run)
 
     filename = f"results-{owned_run.run_name or run_id}.zip"
-    content_disposition = _format_attachment_content_disposition(filename)
     try:
-        zipped_downloads = await get_all_downloads_zipped(db, owned_run, settings=settings)
-        return StreamingResponse(
-            zipped_downloads,
+        with zip_path.open("wb") as zip_file:
+            await write_all_results_to_zip(
+                zip_file=zip_file, db=db, run=owned_run, settings=settings
+            )
+        return FileResponse(
+            path=zip_path,
             media_type="application/zip",
-            headers={"Content-Disposition": content_disposition},
+            filename=filename,
+            content_disposition_type="attachment",
         )
     except S3ConfigurationError as exc:
         raise HTTPException(
