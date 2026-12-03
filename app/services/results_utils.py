@@ -6,14 +6,18 @@ import csv
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass
 from io import BytesIO, StringIO
-from typing import Any, Literal, Protocol, cast, get_args
+from shutil import copyfileobj
+from typing import IO, Any, Literal, Protocol, cast, get_args
 from urllib.parse import quote
 from zipfile import ZipFile
 
+from botocore.exceptions import BotoCoreError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
 from ..db.models.core import DataTransfer, RunOutput, S3Object, WorkflowRun
@@ -30,6 +34,7 @@ from .s3 import (
     list_s3_files,
     read_s3_bytes,
     read_s3_file,
+    stream_s3_bytes,
 )
 
 OutputCategory = Literal["report", "stats_csv", "pdb", "snapshot", "alignment", "pae", "usage"]
@@ -1409,14 +1414,16 @@ async def get_result_output_downloads(
     return ResultOutputDownloads(downloads=downloads, zip_categories=zip_categories)
 
 
-async def get_all_downloads_zipped(
-    db: Session, run: WorkflowRun, settings: Settings | None = None
-) -> BytesIO:
+async def write_all_results_to_zip(
+    zip_file: IO[bytes], db: Session, run: WorkflowRun, settings: Settings | None = None
+) -> None:
     """
-    Get all results for a run as a zip file.
+    Get all results for a run, and write them to the file object given in zip_file.
 
-    Currently builds the zip in memory and returns a BytesIO object that can
-    be used in StreamingResponse.
+    We need to write the zip file on disk - trying to construct the zip
+    in memory led to out-of-memory errors.
+
+    Intended to return as a FileResponse.
     """
     settings = settings or get_settings()
     results_spec = get_output_spec(run)
@@ -1429,20 +1436,27 @@ async def get_all_downloads_zipped(
     ]
 
     used_filenames: set[str] = set()
-    zip_file = BytesIO()
     with ZipFile(zip_file, "w") as zip_obj:
         for key, output in downloads:
-            content = await read_s3_bytes(key, settings=settings)
             output_name = get_safe_zip_filename(output.category, output.label)
             # Simple protection against duplicate filenames
             if output_name in used_filenames:
                 output_name = get_safe_zip_filename(
                     output.category, f"{len(used_filenames)}_{output.label}"
                 )
-            zip_obj.writestr(output_name, content)
+            with closing(await run_in_threadpool(stream_s3_bytes, key, settings=settings)) as body:
+                with zip_obj.open(output_name, "w", force_zip64=True) as entry:
+                    try:
+                        await run_in_threadpool(
+                            copyfileobj,
+                            body,
+                            entry,
+                            length=1024 * 1024,
+                        )
+                    except BotoCoreError as exc:
+                        raise S3ServiceError(f"Failed to read file from S3: {exc}") from exc
+
             used_filenames.add(output_name)
-    zip_file.seek(0)
-    return zip_file
 
 
 async def get_category_downloads_zipped(
