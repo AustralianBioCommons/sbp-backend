@@ -5,7 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 from tempfile import NamedTemporaryFile
 from unittest.mock import AsyncMock, MagicMock, patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from botocore.exceptions import ReadTimeoutError
@@ -635,6 +635,7 @@ async def test_get_result_download_all_returns_valid_zip_file(download_all_clien
         assert zip_file.read("stats_csv/ranked_designs.csv") == b"score\n0.9\n"
         assert zip_file.read("pdb/model.pdb") == b"ATOM\n"
         assert zip_file.read("pdb/another_model.pdb") == b"ATOM SECOND MODEL\n"
+        assert all(info.compress_type == ZIP_DEFLATED for info in zip_file.infolist())
     assert not list(tmp_path.iterdir())
 
 

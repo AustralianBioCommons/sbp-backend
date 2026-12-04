@@ -6,7 +6,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from botocore.response import StreamingBody
@@ -718,6 +718,9 @@ async def test_get_all_downloads_zipped_writes_category_label_files_and_reads_ea
         }
         assert zip_file.read("stats_csv/ranked_designs.csv") == b"score\n0.9\n"
         assert zip_file.read("pdb/model.pdb") == b"ATOM\n" * 300_000
+        assert all(info.compress_type == ZIP_DEFLATED for info in zip_file.infolist())
+        model_info = zip_file.getinfo("pdb/model.pdb")
+        assert model_info.compress_size < model_info.file_size
 
     assert mock_stream_s3_bytes.call_count == len(output_contents)
     assert {call.args[0] for call in mock_stream_s3_bytes.call_args_list} == set(output_contents)

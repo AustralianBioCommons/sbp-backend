@@ -12,7 +12,7 @@ from io import BytesIO, StringIO
 from shutil import copyfileobj
 from typing import IO, Any, Literal, Protocol, cast, get_args
 from urllib.parse import quote
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from botocore.exceptions import BotoCoreError
 from sqlalchemy import select
@@ -1436,7 +1436,7 @@ async def write_all_results_to_zip(
     ]
 
     used_filenames: set[str] = set()
-    with ZipFile(zip_file, "w") as zip_obj:
+    with ZipFile(zip_file, "w", compression=ZIP_DEFLATED) as zip_obj:
         for key, output in downloads:
             output_name = get_safe_zip_filename(output.category, output.label)
             # Simple protection against duplicate filenames
