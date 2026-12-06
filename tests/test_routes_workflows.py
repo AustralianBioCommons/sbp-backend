@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,11 +12,14 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db.models import QueuedJob
+from app.db.models import ComputeBackend, QueuedJob
 from app.db.models.core import AppUser, DataTransfer, RunMetric, Workflow, WorkflowRun
 from app.routes.dependencies import get_current_user_id, get_db
-from app.services.s3 import S3UploadResult
+from app.schemas.backend import ComputeBackendName
+from app.services.fasta_validation import ProteinFastaValidator
+from app.services.s3 import S3ConfigurationError, S3ServiceError, S3UploadResult
 from app.services.seqera_errors import WorkflowLaunchError
+from tests.datagen import WorkflowFactory
 
 ROLES_CLAIM = "https://biocommons.org.au/roles"
 WORKFLOW_ROLE = "biocommons/group/sbp_workflow_execution"
@@ -69,7 +72,7 @@ async def _queue_job_for_route_prepare(form, **kwargs):
 
 
 @pytest.fixture
-def role_check_client(test_engine):
+def role_check_client(test_engine, default_backend):
     """Test client with auth bypassed but require_workflow_execution_role active."""
     from app.main import create_app
 
@@ -82,6 +85,7 @@ def role_check_client(test_engine):
         bind=test_engine, autocommit=False, autoflush=False, expire_on_commit=False
     )
     setup_session = SessionLocal()
+    setup_session.merge(default_backend)
     if not setup_session.get(AppUser, user_id):
         setup_session.add(
             AppUser(
@@ -119,7 +123,9 @@ def role_check_client(test_engine):
 
 
 @patch("app.routes.workflows.prepare_proteindj_workflow", side_effect=_queue_job_for_route_prepare)
-def test_launch_success_without_dataset(mock_prepare, client: TestClient, test_engine):
+def test_launch_success_without_dataset(
+    mock_prepare, client: TestClient, test_engine, default_backend
+):
     """Test successful workflow launch without dataset."""
     payload = {
         "launch": {
@@ -155,6 +161,7 @@ def test_launch_success_without_dataset(mock_prepare, client: TestClient, test_e
         created_run = db.execute(
             select(
                 WorkflowRun.id,
+                WorkflowRun.backend_id,
                 WorkflowRun.seqera_run_id,
                 WorkflowRun.run_name,
                 WorkflowRun.binder_name,
@@ -164,6 +171,7 @@ def test_launch_success_without_dataset(mock_prepare, client: TestClient, test_e
             ).where(WorkflowRun.id == UUID(data["runId"]))
         ).first()
         assert created_run is not None
+        assert created_run.backend_id == ComputeBackend.get_by_name(db, ComputeBackendName.GADI).id
         assert created_run.seqera_run_id is None
         assert created_run.run_name == "test-run"
         assert created_run.binder_name == "PDL1"
@@ -194,7 +202,7 @@ def test_launch_success_without_dataset(mock_prepare, client: TestClient, test_e
 
 @patch("app.routes.workflows.prepare_proteindj_workflow")
 def test_launch_queue_preparation_configuration_error(
-    mock_prepare, client: TestClient, test_engine
+    mock_prepare, client: TestClient, test_engine, default_backend
 ):
     """Local queue payload configuration errors should return 500."""
     mock_prepare.side_effect = WorkflowLaunchError("Missing output identifier for workflow launch")
@@ -221,7 +229,9 @@ def test_launch_queue_preparation_configuration_error(
 
 
 @patch("app.routes.workflows.prepare_proteindj_workflow")
-def test_launch_queue_preparation_error(mock_prepare, client: TestClient, test_engine):
+def test_launch_queue_preparation_error(
+    mock_prepare, client: TestClient, test_engine, default_backend
+):
     """Unexpected queue preparation errors are returned as local queue failures."""
     mock_prepare.side_effect = RuntimeError("could not build queue payload")
 
@@ -292,7 +302,7 @@ def _add_rfdiffusion_workflow(test_engine):
     side_effect=_queue_job_for_route_prepare,
 )
 def test_launch_de_novo_design_rfdiffusion_routes_to_proteindj(
-    mock_prepare_proteindj, client: TestClient, test_engine
+    mock_prepare_proteindj, client: TestClient, test_engine, default_backend
 ):
     """tool='rfdiffusion' on de-novo-design must dispatch to the proteindj executor."""
     _add_rfdiffusion_workflow(test_engine)
@@ -634,7 +644,7 @@ def _add_proteinfold_workflow(test_engine):
     "app.routes.workflows.prepare_proteinfold_workflow", side_effect=_queue_job_for_route_prepare
 )
 def test_launch_proteinfold_success(
-    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine
+    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine, default_backend
 ):
     """Test successful proteinfold workflow launch."""
     _add_proteinfold_workflow(test_engine)
@@ -679,7 +689,7 @@ def test_launch_proteinfold_success(
 @patch("app.routes.workflows.read_csv_from_s3")
 @patch("app.routes.workflows.prepare_proteinfold_workflow")
 def test_launch_proteinfold_queue_preparation_configuration_error(
-    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine
+    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine, default_backend
 ):
     """Local queue payload configuration errors should return 500."""
     _add_proteinfold_workflow(test_engine)
@@ -718,7 +728,7 @@ def test_launch_proteinfold_queue_preparation_configuration_error(
 @patch("app.routes.workflows.read_csv_from_s3")
 @patch("app.routes.workflows.prepare_proteinfold_workflow")
 def test_launch_proteinfold_queue_preparation_error(
-    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine
+    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine, default_backend
 ):
     """Unexpected queue preparation errors should return 500."""
     _add_proteinfold_workflow(test_engine)
@@ -777,7 +787,9 @@ def _protein_entity(sequence="ACDEFGHIK", copy_number=1):
     }
 
 
-def test_launch_single_prediction_rejects_missing_entities(client: TestClient, test_engine):
+def test_launch_single_prediction_rejects_missing_entities(
+    client: TestClient, test_engine, default_backend
+):
     _add_proteinfold_workflow(test_engine)
     payload = {
         "launch": {"workflow": "single-prediction", "tool": "colabfold", "runName": "sp-no-ent"},
@@ -789,7 +801,9 @@ def test_launch_single_prediction_rejects_missing_entities(client: TestClient, t
     assert "entities" in response.json()["detail"]
 
 
-def test_launch_single_prediction_rejects_too_many_entities(client: TestClient, test_engine):
+def test_launch_single_prediction_rejects_too_many_entities(
+    client: TestClient, test_engine, default_backend
+):
     _add_proteinfold_workflow(test_engine)
     payload = _single_prediction_payload([_protein_entity(copy_number=53)])
     response = client.post("/api/workflows/launch", json=payload)
@@ -797,7 +811,9 @@ def test_launch_single_prediction_rejects_too_many_entities(client: TestClient, 
     assert "Too many entities" in response.json()["detail"]
 
 
-def test_launch_single_prediction_requires_protein(client: TestClient, test_engine):
+def test_launch_single_prediction_requires_protein(
+    client: TestClient, test_engine, default_backend
+):
     _add_proteinfold_workflow(test_engine)
     entities = [
         {"id": "seq1", "moleculeType": "dna", "copyNumber": 1, "sequence": "ACGT"},
@@ -808,7 +824,9 @@ def test_launch_single_prediction_requires_protein(client: TestClient, test_engi
     assert "must be a protein" in response.json()["detail"]
 
 
-def test_launch_single_prediction_rejects_oversized_alphafold2(client: TestClient, test_engine):
+def test_launch_single_prediction_rejects_oversized_alphafold2(
+    client: TestClient, test_engine, default_backend
+):
     _add_proteinfold_workflow(test_engine)
     payload = _single_prediction_payload([_protein_entity(sequence="A" * 1000)], tool="alphafold2")
     response = client.post("/api/workflows/launch", json=payload)
@@ -822,7 +840,7 @@ def test_launch_single_prediction_rejects_oversized_alphafold2(client: TestClien
     "app.routes.workflows.prepare_proteinfold_workflow", side_effect=_queue_job_for_route_prepare
 )
 def test_launch_single_prediction_boltz_potentials_reduces_limit(
-    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine
+    mock_prepare, mock_read_csv, mock_upload_csv, client: TestClient, test_engine, default_backend
 ):
     _add_proteinfold_workflow(test_engine)
     _mock_samplesheet_staging(
@@ -853,6 +871,20 @@ _LAUNCH_PAYLOAD = {
     "s3InputKey": "inputs/samplesheets/test.csv",
     "formData": {"workflow": "de-novo-design", "tool": "bindcraft"},
 }
+
+
+def test_launch_requires_configured_gadi_backend(client, test_engine, default_backend):
+    with Session(test_engine) as session:
+        backend = ComputeBackend.get_by_name(session, ComputeBackendName.GADI)
+        session.delete(backend)
+        session.commit()
+
+    response = client.post("/api/workflows/launch", json=_LAUNCH_PAYLOAD)
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Gadi compute backend is not configured."
+    with Session(test_engine) as session:
+        assert session.scalar(select(func.count()).select_from(WorkflowRun)) == 0
 
 
 @patch("app.routes.workflows.prepare_proteindj_workflow", side_effect=_queue_job_for_route_prepare)
@@ -911,7 +943,7 @@ def test_create_app_fails_when_workflow_env_vars_unset(monkeypatch, mocker, test
 
 
 @pytest.fixture
-def wisps_client(test_engine):
+def wisps_client(test_engine, default_backend):
     """Test client with both BindCraft and interaction-screening workflows in the DB."""
     from sqlalchemy.orm import sessionmaker
 
@@ -924,6 +956,7 @@ def wisps_client(test_engine):
         bind=test_engine, autocommit=False, autoflush=False, expire_on_commit=False
     )
     setup_session = SessionLocal()
+    setup_session.merge(default_backend)
 
     if not setup_session.get(AppUser, user_id):
         setup_session.add(
@@ -982,7 +1015,10 @@ def wisps_client(test_engine):
     application.dependency_overrides[get_current_user_id] = lambda: user_id
     application.dependency_overrides[require_workflow_execution_role] = lambda: None
 
-    with TestClient(application) as c:
+    with (
+        patch("app.routes.workflows.read_s3_file", return_value=">protein\nMAGT\n"),
+        TestClient(application) as c,
+    ):
         yield c
 
 
@@ -1293,17 +1329,26 @@ def test_get_workflow_credits_multipliers_match_spec(client: TestClient):
 
     bulk = by_category["bulk-prediction"]
     assert bulk["basis"] == CreditBasis.FASTA_SIZE_PER_ENTRY.value
-    assert bulk["toolMultipliers"] == {"boltz": 1, "colabfold": 3}
-    assert bulk["sizeMultipliers"] == [
-        {"minLength": 1, "maxLength": 1000, "multiplier": 1},
-        {"minLength": 1001, "maxLength": 1999, "multiplier": 4},
-        {"minLength": 2000, "maxLength": 2999, "multiplier": 10},
-        {"minLength": 3000, "maxLength": 4000, "multiplier": 16},
-    ]
+    assert bulk["toolMultipliers"] == {}
 
     screening = by_category["interaction-screening"]
-    assert screening["basis"] == CreditBasis.FASTA_PAIR_PRODUCT.value
-    assert screening["toolMultipliers"] == {"boltz": 1, "colabfold": 5}
+    assert screening["basis"] == CreditBasis.FASTA_SIZE_PER_PAIR.value
+    assert screening["toolMultipliers"] == {}
+    assert screening["toolSizeMultipliers"] == {
+        "boltz": [
+            {"minLength": 1, "maxLength": 1000, "multiplier": 1},
+            {"minLength": 1001, "maxLength": 2000, "multiplier": 3},
+            {"minLength": 2001, "maxLength": 3000, "multiplier": 5},
+            {"minLength": 3001, "maxLength": 4000, "multiplier": 9},
+        ],
+        "colabfold": [
+            {"minLength": 1, "maxLength": 1000, "multiplier": 3},
+            {"minLength": 1001, "maxLength": 2000, "multiplier": 10},
+            {"minLength": 2001, "maxLength": 3000, "multiplier": 20},
+            {"minLength": 3001, "maxLength": 4000, "multiplier": 50},
+        ],
+    }
+    assert bulk["toolSizeMultipliers"] == screening["toolSizeMultipliers"]
 
 
 # ── Server-side credit deduction at launch ───────────────────────────────────
@@ -1318,6 +1363,7 @@ def test_launch_deducts_credits_when_enabled(
     test_engine,
     monkeypatch,
     mock_settings,
+    default_backend,
 ):
     """With credits enabled, a successful de-novo launch deducts multiplier × designs."""
     mock_settings.enable_credits = True
@@ -1382,7 +1428,7 @@ def test_launch_rejected_when_insufficient_credits(
 
 @patch("app.routes.workflows.prepare_proteindj_workflow", side_effect=_queue_job_for_route_prepare)
 def test_launch_does_not_deduct_when_credits_disabled(
-    mock_prepare, client, test_engine, monkeypatch
+    mock_prepare, client, test_engine, monkeypatch, default_backend
 ):
     """With credits disabled (default), launches never touch the balance."""
     monkeypatch.delenv("ENABLE_CREDITS", raising=False)
@@ -1422,9 +1468,9 @@ def _add_bulk_prediction_workflow(test_engine):
         existing = db.scalar(select(Workflow).where(Workflow.name == "bulk-prediction"))
         if not existing:
             db.add(
-                Workflow(
-                    id=uuid4(),
+                WorkflowFactory.build(
                     name="bulk-prediction",
+                    tool=None,
                     description="WISPS bulk prediction workflow",
                     repo_url="https://github.com/test/wisps",
                     default_revision="main",
@@ -1468,11 +1514,14 @@ def test_launch_bulk_prediction_stages_single_multi_fasta(
     mock_read_file,
     wisps_client: TestClient,
     test_engine,
+    mock_settings,
 ):
     """Bulk-prediction stages the one multi-FASTA its samplesheet row references
     and hands the pipeline a samplesheet pointing at the Gadi-local copy."""
     _add_bulk_prediction_workflow(test_engine)
+    wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
     _mock_bulk_prediction_staging(mock_read_csv, mock_upload_csv)
+    mock_read_file.return_value = ">protein\nMAGT\n"
     payload = {
         "launch": {"workflow": "bulk-prediction", "tool": "boltz", "runName": "bulk-run"},
         "s3InputKey": "inputs/samplesheets/test.csv",
@@ -1482,7 +1531,10 @@ def test_launch_bulk_prediction_stages_single_multi_fasta(
     response = wisps_client.post("/api/workflows/launch", json=payload)
 
     assert response.status_code == 201
-    mock_read_file.assert_not_called()  # Credits disabled: no FASTA pricing read.
+    mock_read_file.assert_awaited_once_with(
+        "input/20260101_120000_bulk-run_sequences.fasta", settings=mock_settings
+    )
+    mock_read_csv.assert_awaited_once_with(payload["s3InputKey"], settings=mock_settings)
     run_id = UUID(response.json()["runId"])
     call_kwargs = mock_prepare.call_args.kwargs
     assert call_kwargs["form_data"].fastaS3Uri == BULK_FASTA_URI
@@ -1512,13 +1564,13 @@ def test_launch_bulk_prediction_stages_single_multi_fasta(
         ("boltz", _fasta_with(5, "seq"), 5),
         (
             "boltz",
-            ">short\n" + "A" * 800 + "\n>complex\n" + "A" * 800 + ":\n" + "B" * 700 + "\n",
-            5,
+            ">short\n" + "A" * 800 + "\n>complex\n" + "A" * 800 + ":\n" + "C" * 700 + "\n",
+            4,
         ),
         (
             "colabfold",
-            ">short\n" + "A" * 800 + "\n>complex\n" + "A" * 800 + ":\n" + "B" * 700 + "\n",
-            15,
+            ">short\n" + "A" * 800 + "\n>complex\n" + "A" * 800 + ":\n" + "C" * 700 + "\n",
+            13,
         ),
     ],
 )
@@ -1543,7 +1595,7 @@ def test_launch_bulk_prediction_deducts_credits_when_enabled(
     mock_settings.enable_credits = True
     wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
     _mock_bulk_prediction_staging(mock_read_csv, mock_upload_csv)
-    mock_read_file.side_effect = lambda key: {
+    mock_read_file.side_effect = lambda key, *, settings: {
         "input/20260101_120000_bulk-run_sequences.fasta": fasta_text
     }[key]
     with Session(test_engine) as db:
@@ -1558,6 +1610,10 @@ def test_launch_bulk_prediction_deducts_credits_when_enabled(
     response = wisps_client.post("/api/workflows/launch", json=payload)
 
     assert response.status_code == 201
+    mock_read_file.assert_awaited_once_with(
+        "input/20260101_120000_bulk-run_sequences.fasta", settings=mock_settings
+    )
+    mock_read_csv.assert_awaited_once_with(payload["s3InputKey"], settings=mock_settings)
     run_id = UUID(response.json()["runId"])
     mock_prepare.assert_called_once()
     with Session(test_engine) as db:
@@ -1570,7 +1626,7 @@ def test_launch_bulk_prediction_deducts_credits_when_enabled(
 @pytest.mark.parametrize(
     ("fasta_text", "balance", "expected_status"),
     [
-        (">complex\n" + "A" * 800 + ":" + "B" * 700, 3, 402),
+        (">complex\n" + "A" * 800 + ":" + "C" * 700, 2, 402),
         (">oversize\n" + "A" * 4001, 100, 422),
         (">empty\n", 100, 422),
         ("", 100, 422),
@@ -1646,6 +1702,7 @@ def test_upload_bulk_prediction_dataset_endpoint_rejects_sequences_payload(
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize(("tool", "expected_cost"), [("boltz", 12), ("colabfold", 43)])
 @patch("app.routes.workflows.read_s3_file")
 @patch("app.routes.workflows.upload_samplesheet_rows_to_s3")
 @patch("app.routes.workflows.read_csv_from_s3")
@@ -1658,19 +1715,21 @@ def test_launch_interaction_screening_deducts_credits_when_enabled(
     wisps_client: TestClient,
     test_engine,
     mock_settings,
+    tool,
+    expected_cost,
 ):
-    """With credits enabled, interaction-screening charges tool_multiplier ×
-    (query entries × target entries), counted from the FASTA records in the
-    files the samplesheet's g1/g2 rows reference, not the client-supplied
-    fastaContent."""
+    """Charge each pair's combined length using the samplesheet's S3 FASTAs."""
     mock_settings.enable_credits = True
     wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
     _mock_interaction_screening_staging(mock_read_csv, mock_upload_rows)
     fasta_by_key = {
-        "input/20260101_120000_wisps-run_query.fasta": _fasta_with(3, "q"),
-        "input/20260101_120000_wisps-run_target.fasta": _fasta_with(2, "t"),
+        "input/20260101_120000_wisps-run_query.fasta": ">q1\n" + "A" * 400 + "\n>q2\n" + "A" * 1200,
+        "input/20260101_120000_wisps-run_target.fasta": ">t1\n"
+        + "A" * 400
+        + "\n>t2\n"
+        + "A" * 1000,
     }
-    mock_read_file.side_effect = lambda key: fasta_by_key[key]
+    mock_read_file.side_effect = lambda key, *, settings: fasta_by_key[key]
     with Session(test_engine) as db:
         db.execute(update(AppUser).where(AppUser.id == TEST_USER_ID).values(credit=100))
         db.commit()
@@ -1678,7 +1737,7 @@ def test_launch_interaction_screening_deducts_credits_when_enabled(
     payload = {
         "launch": {
             "workflow": "interaction-screening",
-            "tool": "boltz",
+            "tool": tool,
             "runName": "wisps-credit-run",
         },
         "s3InputKey": "inputs/samplesheets/test.csv",
@@ -1687,34 +1746,43 @@ def test_launch_interaction_screening_deducts_credits_when_enabled(
     response = wisps_client.post("/api/workflows/launch", json=payload)
 
     assert response.status_code == 201
+    assert mock_read_file.await_count == 2
+    mock_read_file.assert_has_awaits([call(key, settings=mock_settings) for key in fasta_by_key])
+    mock_read_csv.assert_awaited_once_with(payload["s3InputKey"], settings=mock_settings)
     run_id = UUID(response.json()["runId"])
     mock_prepare.assert_called_once()
     with Session(test_engine) as db:
         credit = db.scalar(select(AppUser.credit).where(AppUser.id == TEST_USER_ID))
         credit_cost = db.scalar(select(WorkflowRun.credit_cost).where(WorkflowRun.id == run_id))
-    assert credit == 94  # 100 − (1 × 3 query × 2 target)
-    assert credit_cost == 6  # persisted on the run for admin display
+    assert credit == 100 - expected_cost
+    assert credit_cost == expected_cost
 
 
+@pytest.mark.parametrize(
+    ("fasta_text", "expected_status"),
+    [(_fasta_with(1, "s"), 402), (">s\n" + "A" * 2001, 422)],
+)
 @patch("app.routes.workflows.read_s3_file")
 @patch("app.routes.workflows.read_csv_from_s3")
 @patch("app.routes.workflows.prepare_wisps_workflow", side_effect=_queue_job_for_route_prepare)
-def test_launch_interaction_screening_rejected_when_insufficient_credits(
+def test_launch_interaction_screening_rejects_invalid_or_unaffordable_inputs(
     mock_prepare,
     mock_read_csv,
     mock_read_file,
     wisps_client: TestClient,
     test_engine,
     mock_settings,
+    fasta_text,
+    expected_status,
 ):
-    """With credits enabled, an unaffordable WISPS launch is rejected (402) and not queued."""
+    """Reject unsupported pair lengths or insufficient credits before queuing."""
     mock_settings.enable_credits = True
     wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
     mock_read_csv.return_value = [
         {"id": "query", "sequence": IS_QUERY_URI, "group": "g1", "type": "protein"},
         {"id": "target", "sequence": IS_TARGET_URI, "group": "g2", "type": "protein"},
     ]
-    mock_read_file.return_value = _fasta_with(1, "s")
+    mock_read_file.return_value = fasta_text
     with Session(test_engine) as db:
         db.execute(update(AppUser).where(AppUser.id == TEST_USER_ID).values(credit=0))
         db.commit()
@@ -1730,8 +1798,185 @@ def test_launch_interaction_screening_rejected_when_insufficient_credits(
     }
     response = wisps_client.post("/api/workflows/launch", json=payload)
 
-    assert response.status_code == 402
+    assert response.status_code == expected_status
+    if expected_status == 422:
+        assert "4002 is unsupported" in response.json()["detail"]
     mock_prepare.assert_not_called()
     with Session(test_engine) as db:
         credit = db.scalar(select(AppUser.credit).where(AppUser.id == TEST_USER_ID))
+        assert db.scalar(select(func.count()).select_from(WorkflowRun)) == 0
     assert credit == 0  # unchanged
+
+
+@pytest.mark.parametrize("credits_enabled", [False, True])
+@pytest.mark.parametrize("workflow_name", ["bulk-prediction", "interaction-screening"])
+@pytest.mark.parametrize("invalid_fasta", [">p\nAC1X", ">p\nACD::EF", ">empty\n", ""])
+def test_wisps_launch_validates_s3_fasta_independently_of_credits(
+    wisps_client, test_engine, mock_settings, credits_enabled, workflow_name, invalid_fasta
+):
+    _add_bulk_prediction_workflow(test_engine)
+    mock_settings.enable_credits = credits_enabled
+    wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
+    rows = (
+        [{"id": "bulk", "sequence": BULK_FASTA_URI, "type": "protein"}]
+        if workflow_name == "bulk-prediction"
+        else [
+            {"sequence": IS_QUERY_URI, "group": "g1"},
+            {"sequence": IS_TARGET_URI, "group": "g2"},
+        ]
+    )
+    # Interaction screening validates both files, including invalid target entries.
+    with (
+        patch("app.routes.workflows.read_csv_from_s3", return_value=rows),
+        patch(
+            "app.routes.workflows.read_s3_file",
+            side_effect=(
+                [">valid\nACD", invalid_fasta]
+                if workflow_name == "interaction-screening"
+                else [invalid_fasta]
+            ),
+        ),
+        patch("app.routes.workflows.prepare_wisps_workflow") as prepare,
+        patch("app.routes.workflows.upload_csv_to_s3") as upload_csv,
+        patch("app.routes.workflows.upload_samplesheet_rows_to_s3") as upload_rows,
+    ):
+        response = wisps_client.post(
+            "/api/workflows/launch",
+            json={
+                "launch": {"workflow": workflow_name, "tool": "boltz"},
+                "s3InputKey": "inputs/samplesheets/test.csv",
+                "formData": {
+                    **(BULK_FORM_DATA if workflow_name == "bulk-prediction" else IS_FORM_DATA),
+                    "fastaContent": ">client_supplied\nACD",
+                },
+            },
+        )
+    assert response.status_code == 422, response.text
+    assert "Invalid FASTA" in response.json()["detail"]
+    prepare.assert_not_called()
+    upload_csv.assert_not_called()
+    upload_rows.assert_not_called()
+    with Session(test_engine) as db:
+        assert db.scalar(select(func.count()).select_from(WorkflowRun)) == 0
+        assert db.scalar(select(func.count()).select_from(DataTransfer)) == 0
+
+
+@pytest.mark.parametrize("credits_enabled", [False, True])
+@pytest.mark.parametrize("n_chains", [26, 27])
+def test_bulk_launch_chain_limit(
+    wisps_client, test_engine, mock_settings, credits_enabled, n_chains
+):
+    _add_bulk_prediction_workflow(test_engine)
+    mock_settings.enable_credits = credits_enabled
+    wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
+    with Session(test_engine) as db:
+        db.execute(update(AppUser).where(AppUser.id == TEST_USER_ID).values(credit=100))
+        db.commit()
+    # The limit applies independently to each entry, rather than to the whole file.
+    fasta = ">complex\n" + ":".join(["ACD"] * n_chains) + "\n>another\nACD"
+    with (
+        patch("app.routes.workflows.read_csv_from_s3") as read_csv,
+        patch("app.routes.workflows.upload_csv_to_s3") as upload_csv,
+        patch("app.routes.workflows.read_s3_file", return_value=fasta) as read_file,
+        patch(
+            "app.routes.workflows.prepare_wisps_workflow", side_effect=_queue_job_for_route_prepare
+        ) as prepare,
+        patch(
+            "app.routes.workflows.ProteinFastaValidator.validate",
+            wraps=ProteinFastaValidator.validate,
+        ) as validate,
+    ):
+        _mock_bulk_prediction_staging(read_csv, upload_csv)
+        response = wisps_client.post(
+            "/api/workflows/launch",
+            json={
+                "launch": {"workflow": "bulk-prediction", "tool": "boltz"},
+                "s3InputKey": "inputs/samplesheets/test.csv",
+                "formData": BULK_FORM_DATA,
+            },
+        )
+    read_file.assert_awaited_once()
+    read_csv.assert_awaited_once()
+    validate.assert_called_once_with(fasta, max_chains=26)
+    if n_chains == 27:
+        assert response.status_code == 422, response.text
+        assert "at most 26 chains" in response.json()["detail"]
+        prepare.assert_not_called()
+        upload_csv.assert_not_called()
+    else:
+        assert response.status_code == 201, response.text
+        prepare.assert_called_once()
+        with Session(test_engine) as db:
+            credit_cost = db.scalar(
+                select(WorkflowRun.credit_cost).where(
+                    WorkflowRun.id == UUID(response.json()["runId"])
+                )
+            )
+            assert credit_cost == (2 if credits_enabled else None)
+
+
+@pytest.mark.parametrize("credits_enabled", [False, True])
+def test_interaction_screening_validates_without_bulk_chain_limit(
+    wisps_client, test_engine, mock_settings, credits_enabled
+):
+    mock_settings.enable_credits = credits_enabled
+    wisps_client.app.dependency_overrides[get_settings] = lambda: mock_settings
+    with Session(test_engine) as db:
+        db.execute(update(AppUser).where(AppUser.id == TEST_USER_ID).values(credit=100))
+        db.commit()
+    fasta = ">complex\n" + ":".join(["ACD"] * 27)
+    with (
+        patch("app.routes.workflows.read_csv_from_s3") as read_csv,
+        patch("app.routes.workflows.upload_samplesheet_rows_to_s3") as upload_rows,
+        patch("app.routes.workflows.read_s3_file", return_value=fasta) as read_file,
+        patch(
+            "app.routes.workflows.prepare_wisps_workflow", side_effect=_queue_job_for_route_prepare
+        ),
+        patch(
+            "app.routes.workflows.ProteinFastaValidator.validate",
+            wraps=ProteinFastaValidator.validate,
+        ) as validate,
+    ):
+        _mock_interaction_screening_staging(read_csv, upload_rows)
+        response = wisps_client.post(
+            "/api/workflows/launch",
+            json={
+                "launch": {"workflow": "interaction-screening", "tool": "boltz"},
+                "s3InputKey": "inputs/samplesheets/test.csv",
+                "formData": IS_FORM_DATA,
+            },
+        )
+    assert response.status_code == 201, response.text
+    read_csv.assert_awaited_once()
+    assert read_file.await_count == 2
+    assert validate.call_count == 2
+    validate.assert_called_with(fasta, max_chains=None)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [(S3ConfigurationError("not configured"), 500), (S3ServiceError("unavailable"), 502)],
+)
+@pytest.mark.parametrize("failed_read", ["read_csv_from_s3", "read_s3_file"])
+def test_wisps_validation_preserves_s3_errors(wisps_client, error, expected_status, failed_read):
+    with (
+        patch(
+            "app.routes.workflows.read_csv_from_s3",
+            return_value=[
+                {"sequence": IS_QUERY_URI, "group": "g1"},
+                {"sequence": IS_TARGET_URI, "group": "g2"},
+            ],
+        ),
+        patch(f"app.routes.workflows.{failed_read}", side_effect=error),
+        patch("app.routes.workflows.prepare_wisps_workflow") as prepare,
+    ):
+        response = wisps_client.post(
+            "/api/workflows/launch",
+            json={
+                "launch": {"workflow": "interaction-screening", "tool": "boltz"},
+                "s3InputKey": "inputs/samplesheets/test.csv",
+                "formData": IS_FORM_DATA,
+            },
+        )
+    assert response.status_code == expected_status, response.text
+    prepare.assert_not_called()
