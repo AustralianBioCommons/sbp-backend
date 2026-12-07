@@ -1,5 +1,56 @@
 # Changelog
 
+## [0.2.0](https://github.com/AustralianBioCommons/sbp-backend/compare/v0.1.2...v0.2.0) (2026-12-07)
+
+
+### Features
+
+* add another warning log to setup alert from CW in grafana ([a668cdc](https://github.com/AustralianBioCommons/sbp-backend/commit/a668cdc619dfe56d4f03c8208d4f9267c24bcbc1))
+* add backend field to WorkflowRun ([afb8c63](https://github.com/AustralianBioCommons/sbp-backend/commit/afb8c6343eaf7c49903fb4a0271fe457726440d4))
+* add endpoint to download bundled prediction structures and PAE ([83f4217](https://github.com/AustralianBioCommons/sbp-backend/commit/83f42175ddaac77bf68d8755db4ff38f53412335))
+* add endpoint to download prediction structures and PAE ([4845992](https://github.com/AustralianBioCommons/sbp-backend/commit/48459928f4a4ef683676b4877175ac7e82731cf7))
+* add warning log to alert on sequera issues ([5a35691](https://github.com/AustralianBioCommons/sbp-backend/commit/5a35691644ce528a022a534243b2ed727dcb8798))
+* add warning log to alert on sequera issues ([61e0507](https://github.com/AustralianBioCommons/sbp-backend/commit/61e05075d3710b663c7d2cc0f360ef9f474ab5ad))
+* admin views for backend models (SBP-722) ([6f93f04](https://github.com/AustralianBioCommons/sbp-backend/commit/6f93f0431a88e9143eb09657361ec7b9be2baccd))
+* admin views for compute backends ([7a0d381](https://github.com/AustralianBioCommons/sbp-backend/commit/7a0d38171caa83be960e3530b447e425119a2de3))
+* BackendWorkflowSettings model ([0f50312](https://github.com/AustralianBioCommons/sbp-backend/commit/0f503126222fbb5c65677c6b3d89b2ea19e5a2b5))
+* calculate bulk prediction cost based on size of each entry ([3c544c2](https://github.com/AustralianBioCommons/sbp-backend/commit/3c544c2d8e404de2cc5fbd32033cd0f236e19e47))
+* ComputeBackend model ([53241d5](https://github.com/AustralianBioCommons/sbp-backend/commit/53241d5bdefcc386336d16bb71c49eec46f52214))
+* ComputeBackend.get_by_name() method ([8823966](https://github.com/AustralianBioCommons/sbp-backend/commit/882396611ae03782e33ddbe04620f2c622a4fb0f))
+* ComputeBackendSettings for backend-specific settings loading ([a8a3767](https://github.com/AustralianBioCommons/sbp-backend/commit/a8a376701cfe479b01ddf347324055ce19923a86))
+* database models for compute backends (SBP-721) ([c7ac291](https://github.com/AustralianBioCommons/sbp-backend/commit/c7ac291373097ecfb2f0c13ca4106cc2ecda291a))
+* get_settings() method for ComputeBackend ([320fe67](https://github.com/AustralianBioCommons/sbp-backend/commit/320fe67559ddc06b5c5d24df989a6d2bb4963ce2))
+* override workflow config for specific workflows/processes (SBP-711) ([236a8f7](https://github.com/AustralianBioCommons/sbp-backend/commit/236a8f7fa4f06e6615cc5c04762f3a810590763b))
+* override workflow config for specific workflows/processes (SBP-711) ([e0ec09b](https://github.com/AustralianBioCommons/sbp-backend/commit/e0ec09b0b51475e5ecaeee90df88771edbab8ff0))
+* update credit calculation for interaction screening (SBP-734) ([#224](https://github.com/AustralianBioCommons/sbp-backend/issues/224)) ([2773653](https://github.com/AustralianBioCommons/sbp-backend/commit/2773653c527461f58d69b43e3fe70848680fc1c2))
+* update credit cost calculation for bulk prediction (SBP-703) ([6da9753](https://github.com/AustralianBioCommons/sbp-backend/commit/6da97539a34c72562fc4d311caf2a7b7cb97426f))
+* use biopython to parse FASTA and get lengths ([0b05fa0](https://github.com/AustralianBioCommons/sbp-backend/commit/0b05fa0a46538509afe3d854a947dba3176c625f))
+* validate maximum number of chains for bulk prediction (SBP-745) ([#223](https://github.com/AustralianBioCommons/sbp-backend/issues/223)) ([976eefa](https://github.com/AustralianBioCommons/sbp-backend/commit/976eefa22841be3e59d8050acd8756fb7832a58e))
+* WorkflowRepoStatus model for tracking status on individual backends ([bca93d0](https://github.com/AustralianBioCommons/sbp-backend/commit/bca93d0680f6e7604481336e72a6215868fa89c5))
+
+
+### Bug Fixes
+
+* add project ID to compute backend model ([4bf5a7c](https://github.com/AustralianBioCommons/sbp-backend/commit/4bf5a7c80a38fa036ec790147949c8d1349f91f1))
+* add Workflow constraints to table_args so migrations don't recreate them ([bae4270](https://github.com/AustralianBioCommons/sbp-backend/commit/bae4270481a2390e54a31e30a7d51924f22bc80f))
+* bound PBS-snapshot cap fallback, count workflow-exec queues ([216e027](https://github.com/AustralianBioCommons/sbp-backend/commit/216e0276672b7a71cc8667d56ae631092ef409cf))
+* check for missing wisps_input_info ([880b997](https://github.com/AustralianBioCommons/sbp-backend/commit/880b9972e616454906090569f4dffedc8d15eca4))
+* default callable ([03b79b8](https://github.com/AustralianBioCommons/sbp-backend/commit/03b79b877ac69760c5e4f4a574feecca5d033fcd))
+* ensure migration removes enums on downgrade ([31402f2](https://github.com/AustralianBioCommons/sbp-backend/commit/31402f2371291268e144ffebd0b1826c906f38d2))
+* make 4000 the limit, not 3999 ([1ede12f](https://github.com/AustralianBioCommons/sbp-backend/commit/1ede12fc4106e8207238ce03e238505db3c1e579))
+* make sure we set env_prefix when loading backend settings ([ed62c3c](https://github.com/AustralianBioCommons/sbp-backend/commit/ed62c3c1f7754afb190bf6e05e2c43ff11ab83e9))
+* make sure WorkflowRepoStatus imported in models.py ([493bbb5](https://github.com/AustralianBioCommons/sbp-backend/commit/493bbb5257d6f3cd6f44612ab9a25c2589d5937c))
+* mypy prefers Sentinel over sentinel ([199404f](https://github.com/AustralianBioCommons/sbp-backend/commit/199404f05cffe5ccb84977e9b3024aa99c4773ef))
+* prevent download all causing memory errors (SBP-754) ([#225](https://github.com/AustralianBioCommons/sbp-backend/issues/225)) ([8ea4338](https://github.com/AustralianBioCommons/sbp-backend/commit/8ea433862aeb06a72982c0b7ad8a5dba16dde247))
+* redo merge, preserving commit history ([f3168cf](https://github.com/AustralianBioCommons/sbp-backend/commit/f3168cf0541ffdfc8b12d2d22108263b020c21ac))
+* resync to preserve commit history after squash-merge ([a61da80](https://github.com/AustralianBioCommons/sbp-backend/commit/a61da8058452ef12ca6f05d33c47f2b37b919c40))
+* schema imports ([8d19903](https://github.com/AustralianBioCommons/sbp-backend/commit/8d199033c502e35b40e503cf3b359010653c649a))
+* set default function for UUID id ([8af827b](https://github.com/AustralianBioCommons/sbp-backend/commit/8af827be7c3ce7e8b81a4d3b776ca092c6c76690))
+* set Gadi as default backend for launch, for now ([8b122cf](https://github.com/AustralianBioCommons/sbp-backend/commit/8b122cfe33d44ee0efe82ea7cd7ddde491ca30b3))
+* update Globus field names ([6c990fa](https://github.com/AustralianBioCommons/sbp-backend/commit/6c990fa4745b9658a037f034af559aa4b1fe4395))
+* update PAE key handling in prediction downloads and add test case for interaction screening ([c7ee908](https://github.com/AustralianBioCommons/sbp-backend/commit/c7ee908c5b24ef7e38c6389c91e43d09d7ab159b))
+* use default_factory for callable default ([d9fd543](https://github.com/AustralianBioCommons/sbp-backend/commit/d9fd543afb887cb23ac667fcf758032cabb24022))
+
 ## [0.1.2](https://github.com/AustralianBioCommons/sbp-backend/compare/v0.1.1...v0.1.2) (2026-11-03)
 
 
