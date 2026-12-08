@@ -12,7 +12,7 @@ from jose.exceptions import JWTError
 
 from ..config import AuthSettings, Settings, get_settings
 
-KEY_CACHE = TTLCache(maxsize=10, ttl=30 * 60)
+KEY_CACHE: TTLCache = TTLCache(maxsize=10, ttl=30 * 60)
 
 
 def _fetch_rsa_keys(auth0_domain: str) -> dict[str, Any]:
