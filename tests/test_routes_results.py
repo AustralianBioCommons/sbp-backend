@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from io import BytesIO
-from unittest.mock import AsyncMock, patch
-from zipfile import ZipFile
+from tempfile import NamedTemporaryFile
+from unittest.mock import AsyncMock, MagicMock, patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-from fastapi import HTTPException
+from botocore.exceptions import ReadTimeoutError
+from botocore.response import StreamingBody
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 
+from app.config import get_settings
 from app.db.models.core import (
     AppUser,
     DataTransfer,
@@ -18,6 +23,7 @@ from app.db.models.core import (
     Workflow,
     WorkflowRun,
 )
+from app.routes.dependencies import get_current_user_id, get_db
 from app.routes.workflow.results import (
     get_result_download_all,
     get_result_download_category,
@@ -28,6 +34,7 @@ from app.routes.workflow.results import (
     get_result_report,
     get_result_setting_params,
     get_result_snapshots,
+    router,
 )
 from app.services.results_utils import ResultOutputDownloads
 from app.services.s3 import S3ConfigurationError, S3ServiceError
@@ -557,10 +564,8 @@ async def test_get_result_downloads_returns_cancelled_status_for_failed_run(test
     assert result.downloads == []
 
 
-@pytest.mark.asyncio
-async def test_get_result_download_all_returns_valid_zip_file(
-    test_db, persistent_models, mock_settings
-):
+@pytest.fixture
+def download_all_run(test_db, persistent_models):
     user = AppUserFactory.create_sync()
     workflow = WorkflowFactory.create_sync(name="de-novo-design")
     run = WorkflowRunFactory.create_sync(
@@ -571,40 +576,140 @@ async def test_get_result_download_all_returns_valid_zip_file(
         run_name="download-all-run",
     )
     test_db.add_all([user, workflow, run])
-    test_db.flush()
+    test_db.commit()
+    return run
 
+
+@pytest.fixture
+def download_all_app(download_all_run, test_db, mock_settings, tmp_path, mocker):
+    run = download_all_run
     output_contents = {
         f"{run.id}/results/ranked_designs.csv": b"score\n0.9\n",
         f"{run.id}/results/ranked_designs/model.pdb": b"ATOM\n",
+        f"{run.id}/results/ranked_designs/another_model.pdb": b"ATOM SECOND MODEL\n",
     }
     outputs = [S3Object(object_key=key, uri=f"s3://bucket/{key}") for key in output_contents]
     test_db.add_all(outputs)
-    test_db.commit()
+    test_db.flush()
     test_db.add_all([_make_run_output(run, item.object_key) for item in outputs])
     test_db.commit()
 
-    async def read_bytes(key: str, **_kwargs) -> bytes:
-        return output_contents[key]
-
-    with patch("app.services.results_utils.read_s3_bytes", new=AsyncMock(side_effect=read_bytes)):
-        response = await get_result_download_all(str(run.id), user.id, test_db, mock_settings)
-
-    body = b"".join([chunk async for chunk in response.body_iterator])
-    returned_zip = BytesIO(body)
-
-    assert response.media_type == "application/zip"
-    assert (
-        response.headers["content-disposition"]
-        == 'attachment; filename="results-download-all-run.zip"; '
-        "filename*=UTF-8''results-download-all-run.zip"
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user_id] = lambda: run.owner.id
+    app.dependency_overrides[get_db] = lambda: test_db
+    app.dependency_overrides[get_settings] = lambda: mock_settings
+    mocker.patch(
+        "app.routes.dependencies.NamedTemporaryFile",
+        side_effect=lambda **kwargs: NamedTemporaryFile(dir=tmp_path, **kwargs),
     )
-    with ZipFile(returned_zip) as zip_file:
+    mocker.patch(
+        "app.services.results_utils.stream_s3_bytes",
+        side_effect=lambda key, **kwargs: StreamingBody(
+            BytesIO(output_contents[key]), len(output_contents[key])
+        ),
+    )
+    return app
+
+
+@pytest.fixture
+async def download_all_client(download_all_app, download_all_run):
+    async with AsyncClient(
+        transport=ASGITransport(app=download_all_app),
+        base_url=f"http://test/{download_all_run.id}/",
+    ) as client:
+        yield client
+
+
+@pytest.mark.asyncio
+async def test_get_result_download_all_returns_valid_zip_file(download_all_client, tmp_path):
+    download = await download_all_client.get("download-all")
+
+    assert download.status_code == 200
+    assert download.headers["content-type"] == "application/zip"
+    assert (
+        download.headers["content-disposition"]
+        == 'attachment; filename="results-download-all-run.zip"'
+    )
+    with ZipFile(BytesIO(download.content)) as zip_file:
         assert set(zip_file.namelist()) == {
             "stats_csv/ranked_designs.csv",
             "pdb/model.pdb",
+            "pdb/another_model.pdb",
         }
         assert zip_file.read("stats_csv/ranked_designs.csv") == b"score\n0.9\n"
         assert zip_file.read("pdb/model.pdb") == b"ATOM\n"
+        assert zip_file.read("pdb/another_model.pdb") == b"ATOM SECOND MODEL\n"
+        assert all(info.compress_type == ZIP_DEFLATED for info in zip_file.infolist())
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("range_header", "expected_status"),
+    [("bytes=invalid", 400), ("bytes=999999-", 416)],
+)
+async def test_get_result_download_all_cleans_up_after_invalid_range(
+    download_all_client, tmp_path, range_header, expected_status
+):
+    response = await download_all_client.get("download-all", headers={"Range": range_header})
+
+    assert response.status_code == expected_status
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_get_result_download_all_cleans_up_after_s3_request_failure(
+    download_all_client, tmp_path, mocker
+):
+    mocker.patch(
+        "app.services.results_utils.stream_s3_bytes",
+        side_effect=S3ServiceError("s3 upstream error"),
+    )
+
+    response = await download_all_client.get("download-all")
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "s3 upstream error"
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_get_result_download_all_cleans_up_after_s3_read_failure(
+    download_all_client, tmp_path, mocker
+):
+    body = MagicMock(spec=StreamingBody)
+    body.read.side_effect = ReadTimeoutError(endpoint_url="https://s3.test", error="timeout")
+    mocker.patch("app.services.results_utils.stream_s3_bytes", return_value=body)
+
+    response = await download_all_client.get("download-all")
+
+    assert response.status_code == 502
+    body.close.assert_called_once()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_get_result_download_all_cleans_up_after_send_failure(
+    download_all_app, download_all_run, tmp_path
+):
+    async def send_failure_app(scope, receive, send):
+        scope["asgi"]["spec_version"] = "2.4"
+
+        async def fail_on_body(message):
+            if message["type"] == "http.response.body":
+                raise OSError("client disconnected")
+            await send(message)
+
+        await download_all_app(scope, receive, fail_on_body)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=send_failure_app), base_url="http://test"
+    ) as client:
+        with pytest.raises(OSError, match="client disconnected"):
+            await client.get(f"/{download_all_run.id}/download-all")
+
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
@@ -1523,7 +1628,7 @@ async def test_get_result_download_all_returns_404_while_results_sync(test_db, m
     test_db.commit()
 
     with patch(
-        "app.routes.workflow.results.get_all_downloads_zipped",
+        "app.routes.workflow.results.write_all_results_to_zip",
         new=AsyncMock(),
     ) as get_zip:
         with pytest.raises(HTTPException) as exc_info:
@@ -1535,7 +1640,9 @@ async def test_get_result_download_all_returns_404_while_results_sync(test_db, m
 
 
 @pytest.mark.asyncio
-async def test_get_result_download_all_maps_s3_configuration_error_to_500(test_db, mock_settings):
+async def test_get_result_download_all_maps_s3_configuration_error_to_500(
+    test_db, mock_settings, tmp_path
+):
     user = AppUser(
         auth0_user_id="auth0|download-all-config-err",
         name="Download All Config Err",
@@ -1550,18 +1657,22 @@ async def test_get_result_download_all_maps_s3_configuration_error_to_500(test_d
     test_db.commit()
 
     with patch(
-        "app.routes.workflow.results.get_all_downloads_zipped",
+        "app.routes.workflow.results.write_all_results_to_zip",
         new=AsyncMock(side_effect=S3ConfigurationError("s3 config missing")),
     ):
         with pytest.raises(HTTPException) as exc_info:
-            await get_result_download_all(str(run.id), user.id, test_db, mock_settings)
+            await get_result_download_all(
+                str(run.id), user.id, test_db, mock_settings, tmp_path / "results.zip"
+            )
 
     assert exc_info.value.status_code == 500
     assert exc_info.value.detail == "s3 config missing"
 
 
 @pytest.mark.asyncio
-async def test_get_result_download_all_maps_s3_service_error_to_502(test_db, mock_settings):
+async def test_get_result_download_all_maps_s3_service_error_to_502(
+    test_db, mock_settings, tmp_path
+):
     user = AppUser(
         auth0_user_id="auth0|download-all-service-err",
         name="Download All Service Err",
@@ -1576,11 +1687,13 @@ async def test_get_result_download_all_maps_s3_service_error_to_502(test_db, moc
     test_db.commit()
 
     with patch(
-        "app.routes.workflow.results.get_all_downloads_zipped",
+        "app.routes.workflow.results.write_all_results_to_zip",
         new=AsyncMock(side_effect=S3ServiceError("s3 upstream error")),
     ):
         with pytest.raises(HTTPException) as exc_info:
-            await get_result_download_all(str(run.id), user.id, test_db, mock_settings)
+            await get_result_download_all(
+                str(run.id), user.id, test_db, mock_settings, tmp_path / "results.zip"
+            )
 
     assert exc_info.value.status_code == 502
     assert exc_info.value.detail == "s3 upstream error"

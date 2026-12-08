@@ -6,12 +6,15 @@ import csv
 import io
 import logging
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, BinaryIO, cast
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.response import StreamingBody
+from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
 
@@ -335,25 +338,36 @@ async def read_s3_file(file_key: str, settings: Settings | None = None) -> str:
         raise S3ServiceError(error_msg) from exc
 
 
-async def read_s3_bytes(file_key: str, settings: Settings | None = None) -> bytes:
-    """
-    Read a binary file from S3 and return its content as bytes.
-    """
+def stream_s3_bytes(
+    file_key: str,
+    settings: Settings | None = None,
+) -> StreamingBody:
+    """Open an S3 object stream; the caller must close it after reading."""
     if settings is None:
         settings = get_settings()
     bucket_name = _get_bucket_name(settings)
-
     try:
         s3_client = get_s3_client(settings=settings)
-
-        # Download file content
         response = s3_client.get_object(Bucket=bucket_name, Key=file_key)
-        content = cast(bytes, response["Body"].read())
-        return content
+        return cast(StreamingBody, response["Body"])
+
     except (BotoCoreError, ClientError) as exc:
         error_msg = f"Failed to read file from S3: {str(exc)}"
         logger.error(error_msg)
         raise S3ServiceError(error_msg) from exc
+
+
+async def read_s3_bytes(file_key: str, settings: Settings | None = None) -> bytes:
+    """
+    Read a binary file from S3 and return its content as bytes.
+    """
+    with closing(await run_in_threadpool(stream_s3_bytes, file_key, settings=settings)) as body:
+        try:
+            return await run_in_threadpool(body.read)
+        except (BotoCoreError, ClientError) as exc:
+            error_msg = f"Failed to read file from S3: {str(exc)}"
+            logger.error(error_msg)
+            raise S3ServiceError(error_msg) from exc
 
 
 async def calculate_csv_column_max(

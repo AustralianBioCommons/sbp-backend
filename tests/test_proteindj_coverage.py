@@ -259,9 +259,14 @@ def test_design_length_formats_min_max_range():
 async def test_prepare_proteindj_workflow_writes_expected_queued_job(
     test_db, persistent_models, seqera_env
 ):
+    seqera_env.seqera.gadi_project = "ab12"
     user = AppUserFactory.create_sync()
     workflow = WorkflowFactory.create_sync(name="de-novo-design", prerun_script_path=None)
     workflow_run = WorkflowRunWithGadiFactory.create_sync(workflow=workflow, owner=user)
+    workflow_run.get_backend().project_id = "backend-project"
+    launch_kwargs = build_backend_launch_kwargs(
+        workflow_run, seqera_env, config_path="/fake/proteindj.config"
+    )
 
     form = _make_launch_form(runName="queued-proteindj-run")
     form_data = _form_data(
@@ -276,7 +281,7 @@ async def test_prepare_proteindj_workflow_writes_expected_queued_job(
         patch(
             "app.services.proteindj_executor.render_workflow_config",
             return_value="config_text",
-        ),
+        ) as get_config,
         patch(
             "app.services.proteindj_executor.get_proteindj_config_profiles",
             return_value=["singularity"],
@@ -288,9 +293,7 @@ async def test_prepare_proteindj_workflow_writes_expected_queued_job(
             db_session=test_db,
             workflow_run=workflow_run,
             pipeline="https://github.com/org/proteindj",
-            **build_backend_launch_kwargs(
-                workflow_run, seqera_env, config_path="/fake/proteindj.config"
-            ),
+            **launch_kwargs,
             revision="main",
             output_id="run-output-id",
             form_data=form_data,
@@ -299,6 +302,10 @@ async def test_prepare_proteindj_workflow_writes_expected_queued_job(
             ),
         )
 
+    resolved_project = launch_kwargs["launch_config"].project_id
+    assert resolved_project == "backend-project"
+    assert resolved_project != seqera_env.seqera.gadi_project
+    assert get_config.call_args.kwargs["gadi_project"] == resolved_project
     queued_job = test_db.scalar(
         select(QueuedJob).where(QueuedJob.workflow_run_id == workflow_run.id)
     )

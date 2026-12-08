@@ -6,9 +6,10 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+from botocore.response import StreamingBody
 from sqlalchemy import select
 
 from app.db.models.core import AppUser, DataTransfer, RunOutput, S3Object, Workflow, WorkflowRun
@@ -34,7 +35,6 @@ from app.services.results_utils import (
     extract_rfdiffusion_max_score,
     extract_wisps_max_score,
     format_log_entries,
-    get_all_downloads_zipped,
     get_category_downloads_zipped,
     get_proteinfold_score_file,
     get_result_output_downloads,
@@ -54,6 +54,7 @@ from app.services.results_utils import (
     run_has_missing_required_categories,
     s3_uri_to_key,
     sync_workflow_outputs,
+    write_all_results_to_zip,
 )
 from app.services.s3 import S3ServiceError
 from tests.datagen import (
@@ -684,7 +685,7 @@ async def test_extract_rfdiffusion_design_count_returns_zero_for_empty_results()
 
 @pytest.mark.asyncio
 async def test_get_all_downloads_zipped_writes_category_label_files_and_reads_each_output(
-    test_db, persistent_models
+    test_db, persistent_models, tmp_path
 ):
     user = AppUserFactory.create_sync()
     run = WorkflowRunFactory.create_sync(
@@ -701,7 +702,7 @@ async def test_get_all_downloads_zipped_writes_category_label_files_and_reads_ea
 
     output_contents = {
         f"{run.id}/results/ranked_designs.csv": b"score\n0.9\n",
-        f"{run.id}/results/ranked_designs/model.pdb": b"ATOM\n",
+        f"{run.id}/results/ranked_designs/model.pdb": b"ATOM\n" * 300_000,
     }
     outputs = [S3Object(object_key=key, uri=f"s3://bucket/{key}") for key in output_contents]
     test_db.add_all([user, run, *outputs])
@@ -709,30 +710,43 @@ async def test_get_all_downloads_zipped_writes_category_label_files_and_reads_ea
     test_db.add_all([_make_run_output(run, item.object_key) for item in outputs])
     test_db.commit()
 
-    async def read_bytes(key: str, **_kwargs) -> bytes:
-        return output_contents[key]
+    streams = {
+        key: MagicMock(wraps=StreamingBody(BytesIO(content), len(content)))
+        for key, content in output_contents.items()
+    }
+    zip_path = tmp_path / "results.zip"
+    with (
+        patch(
+            "app.services.results_utils.stream_s3_bytes",
+            side_effect=lambda key, **kwargs: streams[key],
+        ) as mock_stream_s3_bytes,
+        zip_path.open("wb") as destination,
+    ):
+        await write_all_results_to_zip(destination, test_db, run)
 
-    with patch(
-        "app.services.results_utils.read_s3_bytes",
-        new=AsyncMock(side_effect=read_bytes),
-    ) as mock_read_s3_bytes:
-        zip_buffer = await get_all_downloads_zipped(test_db, run)
-
-    with ZipFile(BytesIO(zip_buffer.getvalue())) as zip_file:
+    with ZipFile(zip_path) as zip_file:
         assert set(zip_file.namelist()) == {
             "stats_csv/ranked_designs.csv",
             "pdb/model.pdb",
         }
         assert zip_file.read("stats_csv/ranked_designs.csv") == b"score\n0.9\n"
-        assert zip_file.read("pdb/model.pdb") == b"ATOM\n"
+        assert zip_file.read("pdb/model.pdb") == b"ATOM\n" * 300_000
+        assert all(info.compress_type == ZIP_DEFLATED for info in zip_file.infolist())
+        model_info = zip_file.getinfo("pdb/model.pdb")
+        assert model_info.compress_size < model_info.file_size
 
-    assert mock_read_s3_bytes.await_count == len(output_contents)
-    assert {call.args[0] for call in mock_read_s3_bytes.await_args_list} == set(output_contents)
+    assert mock_stream_s3_bytes.call_count == len(output_contents)
+    assert {call.args[0] for call in mock_stream_s3_bytes.call_args_list} == set(output_contents)
+
+    for stream in streams.values():
+        stream.close.assert_called_once()
+        assert all(0 < call.args[0] <= 1024 * 1024 for call in stream.read.call_args_list)
+    assert streams[f"{run.id}/results/ranked_designs/model.pdb"].read.call_count > 2
 
 
 @pytest.mark.asyncio
 async def test_get_all_downloads_zipped_keeps_only_lowest_rank_pae_and_drops_plddt(
-    test_db, persistent_models
+    test_db, persistent_models, tmp_path
 ):
     """Single-prediction proteinfold runs publish one *_pae.tsv per model rank
     and a *_plddt.tsv summary; the portal should only ever surface the
@@ -764,16 +778,19 @@ async def test_get_all_downloads_zipped_keeps_only_lowest_rank_pae_and_drops_pld
     test_db.add_all([_make_run_output(run, item.object_key) for item in outputs])
     test_db.commit()
 
-    async def read_bytes(key: str, **_kwargs) -> bytes:
-        return output_contents[key]
-
-    with patch(
-        "app.services.results_utils.read_s3_bytes",
-        new=AsyncMock(side_effect=read_bytes),
+    zip_path = tmp_path / "results.zip"
+    with (
+        patch(
+            "app.services.results_utils.stream_s3_bytes",
+            side_effect=lambda key, **kwargs: StreamingBody(
+                BytesIO(output_contents[key]), len(output_contents[key])
+            ),
+        ),
+        zip_path.open("wb") as destination,
     ):
-        zip_buffer = await get_all_downloads_zipped(test_db, run)
+        await write_all_results_to_zip(destination, test_db, run)
 
-    with ZipFile(BytesIO(zip_buffer.getvalue())) as zip_file:
+    with ZipFile(zip_path) as zip_file:
         assert set(zip_file.namelist()) == {
             "stats_csv/T1024_0_pae.tsv",
             "stats_csv/T1024_ptm.tsv",

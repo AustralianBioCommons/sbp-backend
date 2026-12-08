@@ -11,6 +11,7 @@ from ..config import Settings, get_settings
 from ..db.models import ComputeBackend, QueuedJob, WorkflowRun
 from ..schemas.backend import BackendLaunchConfig, ComputeBackendName, RepositoryTransferMode
 from ..schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, WorkflowUserDetails
+from .cluster_utils import COLABFOLD_PROCESS_OPTIONS
 from .compute_backends import validate_backend_launch_config
 from .data_movement import DataMovement
 from .launch_payloads import DEFAULT_MODULE_LOADS, get_executor_script, send_queued_launch
@@ -111,6 +112,7 @@ async def prepare_proteinfold_workflow(
             user_details=user_details,
             gadi_project=launch_config.project_id,
             pbs_enabled=backend.name == ComputeBackendName.GADI,
+            process_options=COLABFOLD_PROCESS_OPTIONS,
         ),
         "resume": False,
     }

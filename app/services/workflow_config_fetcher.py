@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 
 from ..schemas.workflows.shared import WorkflowUserDetails
+from .cluster_utils import append_process_config
 
 
 def validate_config_path(path_or_url: str) -> None:
@@ -47,14 +49,16 @@ def render_workflow_config(
     user_details: WorkflowUserDetails,
     gadi_project: str | None = None,
     pbs_enabled: bool = True,
+    process_options: Mapping[str, str] | None = None,
 ) -> str:
     """Load workflow config and append PBS project/account options when enabled."""
     base = fetch_workflow_config(config_file_path)
     if not pbs_enabled:
         return base
 
-    cluster_opts = (
-        f"-P {gadi_project} " if gadi_project else ""
-    ) + f"-A {user_details.get_encoded_account_details()}"
-    override = f'\nprocess {{\n    clusterOptions = "{cluster_opts}"\n}}\n'
-    return base + override
+    return append_process_config(
+        base,
+        user_details=user_details,
+        gadi_project=gadi_project,
+        process_options=process_options,
+    )

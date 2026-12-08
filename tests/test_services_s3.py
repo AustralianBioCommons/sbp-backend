@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, IncompleteReadError, ReadTimeoutError
+from botocore.response import StreamingBody
 
 from app.services.s3 import (
     S3ConfigurationError,
@@ -19,6 +21,7 @@ from app.services.s3 import (
     read_csv_from_s3,
     read_s3_bytes,
     read_s3_file,
+    stream_s3_bytes,
     upload_file_to_s3,
 )
 
@@ -257,6 +260,29 @@ async def test_read_s3_file_client_error(mock_s3_settings, mock_s3_client):
         await read_s3_file("results/test/missing.tsv", settings=mock_s3_settings)
 
 
+def test_stream_s3_bytes_returns_body_without_reading_it(mock_s3_settings, mock_s3_client):
+    content = b"first chunk, second chunk, third chunk"
+    raw_stream = BytesIO(content)
+    body = StreamingBody(raw_stream, len(content))
+    mock_s3_client.get_object.return_value = {"Body": body}
+
+    with closing(stream_s3_bytes("results/test/file.tsv", settings=mock_s3_settings)) as stream:
+        assert stream is body
+        assert raw_stream.tell() == 0
+        assert stream.read(4) == content[:4]
+        assert raw_stream.tell() == 4
+
+        chunks = list(stream.iter_chunks(chunk_size=4))
+        assert len(chunks) > 1
+        assert all(0 < len(chunk) <= 4 for chunk in chunks)
+        assert b"".join(chunks) == content[4:]
+
+    assert raw_stream.closed
+    mock_s3_client.get_object.assert_called_once_with(
+        Bucket="test-bucket", Key="results/test/file.tsv"
+    )
+
+
 @pytest.mark.asyncio
 async def test_read_s3_bytes_success(mock_s3_settings, mock_s3_client):
     """Test reading a bytes object from S3."""
@@ -268,10 +294,33 @@ async def test_read_s3_bytes_success(mock_s3_settings, mock_s3_client):
     result = await read_s3_bytes("results/test/file.tsv", settings=mock_s3_settings)
 
     assert result == content
+    mock_response["Body"].close.assert_called_once()
     mock_s3_client.get_object.assert_called_once_with(
         Bucket="test-bucket",
         Key="results/test/file.tsv",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ReadTimeoutError(endpoint_url="https://s3.test", error="timeout"),
+        IncompleteReadError(actual_bytes=1, expected_bytes=2),
+    ],
+)
+async def test_read_s3_bytes_wraps_body_read_failure_and_closes_stream(
+    mock_s3_settings, mock_s3_client, error
+):
+    body = MagicMock(spec=StreamingBody)
+    body.read.side_effect = error
+    mock_s3_client.get_object.return_value = {"Body": body}
+
+    with pytest.raises(S3ServiceError, match="Failed to read file from S3") as exc_info:
+        await read_s3_bytes("results/test/file.tsv", settings=mock_s3_settings)
+
+    assert exc_info.value.__cause__ is error
+    body.close.assert_called_once()
 
 
 @pytest.mark.asyncio

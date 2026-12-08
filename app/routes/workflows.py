@@ -57,11 +57,11 @@ from ..services.credits import (
 )
 from ..services.data_movement import DataMovement
 from ..services.datasets import (
-    get_fasta_entry_lengths,
     upload_bulk_prediction_samplesheet_to_s3,
     upload_csv_to_s3,
     upload_interaction_screening_samplesheet_to_s3,
 )
+from ..services.fasta_validation import ProteinFastaValidator
 from ..services.globus_errors import GlobusConfigurationError
 from ..services.proteindj_executor import prepare_proteindj_workflow
 from ..services.proteinfold_executor import prepare_proteinfold_workflow
@@ -215,20 +215,12 @@ async def _stage_referenced_samplesheet_file(
     run_id: UUID,
     workflow_name: str,
     movement: DataMovement,
+    settings: Settings,
+    samplesheet_rows: list[dict[str, str]] | None = None,
 ) -> str:
-    """Validate the workflow's referenced input and prepare its samplesheet for the backend."""
-    try:
-        samplesheet_rows = await read_csv_from_s3(s3_input_key)
-    except S3ConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"S3 configuration error: {exc}",
-        ) from exc
-    except S3ServiceError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to read samplesheet at s3InputKey: {exc}",
-        ) from exc
+    """Prepare the referenced input and samplesheet for the selected backend."""
+    if samplesheet_rows is None:
+        samplesheet_rows = await read_csv_from_s3_or_raise(s3_input_key, settings=settings)
     if not samplesheet_rows:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -269,20 +261,9 @@ async def _stage_referenced_samplesheet_file(
         ) from exc
 
 
-async def _read_wisps_credit_inputs(s3_input_key: str, workflow_name: str) -> WispsInputInfo:
-    """Derive the server-side, non-spoofable credit quantity for a WISPS launch
-    from the already-built samplesheet at s3_input_key (id/sequence[/group]/type
-    rows whose ``sequence`` is a multi-FASTA S3 URI), rather than trusting the
-    client-supplied fastaContent.
-
-    Returns (fasta_entry_lengths, None) for bulk-prediction, with combined
-    chain lengths for the FASTA records across every row's file, or
-    (None, (query_count, target_count)) for interaction-screening, where each
-    count is the number of FASTA records in the file its g1 (query) / g2
-    (target) row references.
-    """
+async def read_s3_file_or_raise(file_key: str, settings: Settings | None = None) -> str:
     try:
-        rows = await read_csv_from_s3(s3_input_key)
+        return await read_s3_file(file_key, settings=settings)
     except S3ConfigurationError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -291,92 +272,92 @@ async def _read_wisps_credit_inputs(s3_input_key: str, workflow_name: str) -> Wi
     except S3ServiceError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to read samplesheet at s3InputKey: {exc}",
+            detail=f"Failed to read input from S3: {exc}",
         ) from exc
+
+
+async def read_csv_from_s3_or_raise(
+    file_key: str, settings: Settings | None = None
+) -> list[dict[str, str]]:
+    try:
+        return await read_csv_from_s3(file_key, settings=settings)
+    except S3ConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"S3 configuration error: {exc}",
+        ) from exc
+    except S3ServiceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to read input from S3: {exc}",
+        ) from exc
+
+
+async def validate_wisps_inputs(
+    s3_input_key: str, workflow_name: str, settings: Settings
+) -> tuple[list[dict[str, str]], WispsInputInfo]:
+    """Validate the pipeline's S3 FASTAs once and derive credit inputs from the results."""
+    rows = await read_csv_from_s3_or_raise(s3_input_key, settings=settings)
     if workflow_name == "interaction-screening":
-        counts = {"g1": 0, "g2": 0}
-        for row in rows:
-            group = row.get("group")
-            if group not in counts:
-                continue
-            counts[group] += len(await _read_referenced_fasta_lengths(row, f"group {group}"))
-        return WispsInputInfo(
-            fasta_entry_lengths=None, query_count=counts["g1"], target_count=counts["g2"]
+        if sorted(row.get("group") or "" for row in rows) != ["g1", "g2"]:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Interaction-screening samplesheet must have exactly one g1 and one g2 row.",
+            )
+    elif len(rows) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Bulk-prediction samplesheet must have exactly one row.",
         )
-    lengths = []
+
+    # Check all references before fetching any FASTA contents.
     for row in rows:
-        lengths.extend(await _read_referenced_fasta_lengths(row, f"row {row.get('id')}"))
-    if not lengths:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Bulk-prediction samplesheet must reference at least one FASTA record.",
-        )
-    return WispsInputInfo(fasta_entry_lengths=lengths)
+        source_uri = (row.get("sequence") or "").strip()
+        if not source_uri.startswith("s3://") or not s3_uri_to_key(source_uri):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invalid S3 URI in samplesheet 'sequence'.",
+            )
 
+    lengths: list[int] = []
+    group_lengths: dict[str, list[int]] = {}
+    for row in rows:
+        label = f"group {row['group']}" if workflow_name == "interaction-screening" else "bulk"
+        fasta_key = cast(str, s3_uri_to_key(row["sequence"]))
+        fasta_text = await read_s3_file_or_raise(fasta_key, settings=settings)
+        try:
+            entries = ProteinFastaValidator.validate(
+                fasta_text, max_chains=26 if workflow_name == "bulk-prediction" else None
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid FASTA for {label}: {exc}",
+            ) from exc
+        entry_lengths = [entry.sequence_length for entry in entries]
+        if workflow_name == "interaction-screening":
+            group_lengths[row["group"]] = entry_lengths
+        else:
+            lengths.extend(entry_lengths)
 
-async def _read_referenced_fasta_lengths(row: dict[str, str], label: str) -> list[int]:
-    """Read record lengths from the S3 FASTA a samplesheet's ``sequence`` references."""
-    fasta_key = s3_uri_to_key(row.get("sequence"))
-    if not fasta_key:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Invalid S3 URI in samplesheet 'sequence' for {label}.",
-        )
-    try:
-        fasta_text = await read_s3_file(fasta_key)
-    except S3ConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"S3 configuration error: {exc}",
-        ) from exc
-    except S3ServiceError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to read FASTA referenced by samplesheet: {exc}",
-        ) from exc
-    try:
-        return get_fasta_entry_lengths(fasta_text)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Invalid FASTA for {label}: {exc}",
-        ) from exc
+    info = (
+        WispsInputInfo(query_lengths=group_lengths["g1"], target_lengths=group_lengths["g2"])
+        if workflow_name == "interaction-screening"
+        else WispsInputInfo(fasta_entry_lengths=lengths)
+    )
+    return rows, info
 
 
 async def _stage_interaction_screening_fastas(
     *,
     db_session: Session,
-    s3_input_key: str,
     run_id: UUID,
     workflow_name: str,
+    s3_input_key: str,
     movement: DataMovement,
+    samplesheet_rows: list[dict[str, str]],
 ) -> str:
-    """Validate WISPS groups and prepare their FASTAs without changing native samplesheets."""
-    try:
-        samplesheet_rows = await read_csv_from_s3(s3_input_key)
-    except S3ConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"S3 configuration error: {exc}",
-        ) from exc
-    except S3ServiceError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to read samplesheet at s3InputKey: {exc}",
-        ) from exc
-    if sorted(row.get("group") or "" for row in samplesheet_rows) != ["g1", "g2"]:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Interaction-screening samplesheet must have exactly one g1 and one g2 row.",
-        )
-    for row in samplesheet_rows:
-        source_uri = (row.get("sequence") or "").strip()
-        source_key = s3_uri_to_key(source_uri)
-        if not source_uri.startswith("s3://") or not source_key:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Invalid S3 URI in samplesheet 'sequence' for group {row['group']}.",
-            )
+    """Prepare validated WISPS FASTAs without rewriting native samplesheets."""
     try:
         return await movement.prepare_samplesheet(
             db_session,
@@ -523,17 +504,32 @@ async def launch_workflow(
         ip_address=_require_launch_var("ip_address", launch_ip or None),
     )
 
-    # Authoritative credit cost (server-side, non-spoofable). For bulk/interaction,
-    # quantity comes from the already-built WISPS samplesheet at s3_input_key, not
-    # the client-supplied fastaContent. Gated by the ENABLE_CREDITS flag so the
-    # feature can be rolled out independently.
-    if is_credits_enabled(settings) and requested_workflow in (
-        "interaction-screening",
-        "bulk-prediction",
-    ):
-        wisps_input_info = await _read_wisps_credit_inputs(s3_input_key, requested_workflow)
-    else:
-        wisps_input_info = None
+    wisps_form_data: WispsFormData | InteractionScreeningFormData | None = None
+    if requested_workflow in ("interaction-screening", "bulk-prediction"):
+        wisps_form_model = (
+            InteractionScreeningFormData
+            if requested_workflow == "interaction-screening"
+            else WispsFormData
+        )
+        try:
+            wisps_form_data = wisps_form_model.model_validate(payload.formData.model_dump())
+        except ValidationError as exc:
+            missing = next(
+                (str(e["loc"][-1]) for e in exc.errors() if e.get("loc")),
+                "formData",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"'{missing}' is required in formData for {requested_workflow}.",
+            ) from exc
+
+    wisps_input_info = None
+    wisps_samplesheet_rows = None
+    if requested_workflow in ("interaction-screening", "bulk-prediction"):
+        wisps_samplesheet_rows, wisps_input_info = await validate_wisps_inputs(
+            s3_input_key, requested_workflow, settings=settings
+        )
+    # Credits reuse the validated S3 inputs, independently of whether charging is enabled.
     try:
         if is_credits_enabled(settings):
             run_credit_cost = launch_credit_cost(
@@ -586,25 +582,6 @@ async def launch_workflow(
     if final_design_count is not None:
         db_session.add(RunMetric(run_id=run_id, final_design_count=final_design_count))
 
-    wisps_form_data: WispsFormData | InteractionScreeningFormData | None = None
-    if workflow_name in ("interaction-screening", "bulk-prediction"):
-        wisps_form_model = (
-            InteractionScreeningFormData
-            if workflow_name == "interaction-screening"
-            else WispsFormData
-        )
-        try:
-            wisps_form_data = wisps_form_model.model_validate(payload.formData.model_dump())
-        except ValidationError as exc:
-            missing = next(
-                (str(e["loc"][-1]) for e in exc.errors() if e.get("loc")),
-                "formData",
-            )
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"'{missing}' is required in formData for {workflow_name}.",
-            ) from exc
-
     if workflow_name in ("single-prediction", "proteinfold"):
         _validate_single_prediction_form(payload.formData, selected_tool)
 
@@ -621,14 +598,16 @@ async def launch_workflow(
             run_id=run_id,
             workflow_name=workflow_name,
             movement=movement,
+            settings=settings,
         )
     elif workflow_name == "interaction-screening":
         s3_input_key = await _stage_interaction_screening_fastas(
             db_session=db_session,
-            s3_input_key=s3_input_key,
             run_id=run_id,
             workflow_name=workflow_name,
+            s3_input_key=s3_input_key,
             movement=movement,
+            samplesheet_rows=cast(list[dict[str, str]], wisps_samplesheet_rows),
         )
     elif workflow_name == "bulk-prediction":
         s3_input_key = await _stage_referenced_samplesheet_file(
@@ -638,6 +617,8 @@ async def launch_workflow(
             run_id=run_id,
             workflow_name=workflow_name,
             movement=movement,
+            settings=settings,
+            samplesheet_rows=cast(list[dict[str, str]], wisps_samplesheet_rows),
         )
 
     staged_input_location: str | None = None
