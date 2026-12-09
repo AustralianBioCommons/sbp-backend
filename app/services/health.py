@@ -3,9 +3,9 @@
 Two probes, both reached through the Seqera Platform API:
 
 1. ``seqera_api`` — can we talk to the Seqera Platform at all?
-2. ``seqera_compute_env`` — is the Gadi-backed compute environment AVAILABLE?
+2. ``seqera_compute_env`` — is the selected backend's compute environment AVAILABLE?
    Seqera reports the Tower Agent connection state via the compute-env ``status``
-   field, which is the closest proxy we have for Gadi-side health.
+   field, which is the closest proxy we have for backend health.
 
 Results are cached in the database for a short TTL so polling (admin dashboard,
 portal banner, scheduler) stays cheap across processes.
@@ -18,19 +18,22 @@ import logging
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from hashlib import blake2b
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from ..config import Settings, get_settings
+from ..config import ComputeBackendSettings, Settings, get_settings
+from ..db.models.backends import ComputeBackend
 from ..db.models.system_status import SystemStatusCache, SystemStatusIncident
 from ..schemas.health import (
     COMPONENT_COMPUTE_ENV,
     COMPONENT_SEQERA_API,
     COMPONENT_TOWER_AGENT,
+    HealthBackend,
     HealthStatus,
     ProbeResult,
     SystemStatus,
@@ -38,11 +41,13 @@ from ..schemas.health import (
 
 logger = logging.getLogger(__name__)
 
+type HealthScope = ComputeBackend | Literal["seqera_api"]
+
 # Probe network budget. Kept short so a hung Seqera call cannot stall the
 # dashboard / submission pre-flight check.
 PROBE_TIMEOUT_SECONDS = 5.0
 
-# Tower Agent liveness probe (opt-in via settings.seqera.enable_agent_healthcheck). This actively
+# Tower Agent liveness probe (opt-in via backend-prefixed settings). This actively
 # verifies the agent by cloning the monitored compute env, creating a throwaway
 # copy (which forces Seqera to validate the agent connection), reading its status,
 # then deleting it. It mutates Seqera state, so it is off by default.
@@ -52,12 +57,6 @@ _AGENT_PROBE_POLL_INTERVAL_SECONDS = 2.0
 # Best-effort retries when deleting the throwaway env, so we don't leak resources.
 _AGENT_PROBE_DELETE_ATTEMPTS = 3
 
-# Cache the whole computed status in the database. 30s TTL keeps repeated polls
-# (admin every 30s, portal every 60s, scheduler checks) off the Seqera API while
-# staying fresh enough to be useful across processes.
-_CACHE_KEY = "system_status"
-_CACHE_LOCK_ID = hash(_CACHE_KEY)
-
 # Seqera compute-env state -> our normalized health bucket.
 _COMPUTE_ENV_STATE_MAP: dict[str, HealthStatus] = {
     "AVAILABLE": "healthy",
@@ -66,10 +65,6 @@ _COMPUTE_ENV_STATE_MAP: dict[str, HealthStatus] = {
     "OFFLINE": "unhealthy",
     "INVALID": "unhealthy",
 }
-
-
-def _agent_probe_enabled(settings: Settings) -> bool:
-    return settings.seqera.enable_agent_healthcheck
 
 
 def _seqera_headers(settings: Settings) -> dict[str, str]:
@@ -161,8 +156,10 @@ async def probe_seqera_api(settings: Settings | None = None) -> ProbeResult:
     return ProbeResult(name=name, status="healthy", latency_ms=latency_ms)
 
 
-async def probe_compute_env(settings: Settings | None = None) -> ProbeResult:
-    """Probe the Gadi-backed compute environment status via the Seqera API.
+async def probe_compute_env(
+    settings: Settings | None = None, *, backend: ComputeBackend
+) -> ProbeResult:
+    """Probe the selected backend's compute environment via the Seqera API.
 
     Reads ``GET /compute-envs/{compute_id}?workspaceId={workspace_id}`` and maps the
     ``computeEnv.status`` field, which reflects the Tower Agent connection state.
@@ -170,8 +167,8 @@ async def probe_compute_env(settings: Settings | None = None) -> ProbeResult:
     name = COMPONENT_COMPUTE_ENV
     settings = settings or get_settings()
     api_url = settings.seqera.api_url.rstrip("/")
-    compute_id = settings.seqera.compute_id
-    workspace_id = settings.seqera.work_space
+    compute_id = backend.seqera_compute_env_id
+    workspace_id = backend.seqera_workspace_id
     headers = _seqera_headers(settings)
 
     url = f"{api_url}/compute-envs/{compute_id}"
@@ -210,8 +207,8 @@ async def probe_compute_env(settings: Settings | None = None) -> ProbeResult:
         error_message = f"Could not read compute environment (HTTP {response.status_code})"
         if response.status_code in (403, 404):
             error_message = (
-                f"{error_message}; check SEQERA_COMPUTE_ID, SEQERA_WORK_SPACE, "
-                "and the access token"
+                f"{error_message}; check backend '{backend.name}' workspace and compute "
+                "environment IDs, and the access token"
             )
         return ProbeResult(
             name=name,
@@ -318,7 +315,9 @@ async def _poll_compute_env_state(
         await asyncio.sleep(_AGENT_PROBE_POLL_INTERVAL_SECONDS)
 
 
-async def probe_tower_agent(settings: Settings | None = None) -> ProbeResult:
+async def probe_tower_agent(
+    settings: Settings | None = None, *, backend: ComputeBackend
+) -> ProbeResult:
     """Actively verify Tower Agent liveness via a clone-create-delete cycle.
 
     Clones the monitored compute env — reusing its platform,
@@ -330,10 +329,12 @@ async def probe_tower_agent(settings: Settings | None = None) -> ProbeResult:
     name = COMPONENT_TOWER_AGENT
     settings = settings or get_settings()
     api_url = settings.seqera.api_url.rstrip("/")
-    compute_id = settings.seqera.compute_id
-    workspace_id = settings.seqera.work_space
+    compute_id = backend.seqera_compute_env_id
+    workspace_id = backend.seqera_workspace_id
     headers = _seqera_headers(settings)
-    agent_probe_timeout = settings.seqera.healthcheck_agent_timeout_seconds
+    agent_probe_timeout = ComputeBackendSettings.load(
+        backend.env_prefix
+    ).healthcheck_timeout_seconds
 
     params = {"workspaceId": workspace_id}
     post_headers = {**headers, "Content-Type": "application/json"}
@@ -435,22 +436,78 @@ async def probe_tower_agent(settings: Settings | None = None) -> ProbeResult:
     )
 
 
-async def collect_system_status(settings: Settings | None = None) -> SystemStatus:
+def get_status_cache_key(scope: HealthScope) -> str:
+    if isinstance(scope, ComputeBackend):
+        return SystemStatusCache.key_for_backend(scope.id)
+    return SystemStatusCache.key_for_backend()
+
+
+async def collect_system_status(
+    settings: Settings | None = None,
+    *,
+    scope: HealthScope,
+) -> SystemStatus:
     """Run the probes concurrently and aggregate into an overall status.
 
     The Tower Agent probe is opt-in because it mutates
     Seqera state (creates and deletes a throwaway compute env).
     """
     settings = settings or get_settings()
-    probes = [probe_seqera_api(settings), probe_compute_env(settings)]
-    if _agent_probe_enabled(settings):
-        probes.append(probe_tower_agent(settings))
+    if isinstance(scope, ComputeBackend):
+        backend_settings = ComputeBackendSettings.load(scope.env_prefix)
+        probes = [probe_compute_env(settings, backend=scope)]
+        if backend_settings.enable_agent_healthcheck:
+            probes.append(probe_tower_agent(settings, backend=scope))
+    else:
+        probes = [probe_seqera_api(settings)]
 
     components = list(await asyncio.gather(*probes))
     overall = _worst([c.status for c in components])
     return SystemStatus(
         overall_status=overall,
         checked_at=datetime.now(UTC),
+        components=components,
+        backend=(
+            HealthBackend(id=scope.id, name=scope.name)
+            if isinstance(scope, ComputeBackend)
+            else None
+        ),
+    )
+
+
+async def collect_configured_system_status(
+    db: Session,
+    *,
+    settings: Settings,
+    force_refresh: bool = False,
+    allow_stale: bool = True,
+) -> SystemStatus:
+    """Aggregate shared API health and enabled backends, using each scope's cache."""
+    backends = db.scalars(select(ComputeBackend).where(ComputeBackend.enabled)).all()
+    statuses = []
+    scopes: list[HealthScope] = ["seqera_api", *backends]
+    for scope in scopes:
+        statuses.append(
+            await get_system_status(
+                db,
+                settings=settings,
+                scope=scope,
+                force_refresh=force_refresh,
+                allow_stale=allow_stale,
+            )
+        )
+    by_component: dict[str, list[ProbeResult]] = {}
+    for status in statuses:
+        for component in status.components:
+            by_component.setdefault(component.name, []).append(component)
+    components = []
+    severity = {"healthy": 0, "degraded": 1, "unhealthy": 2}
+    for results in by_component.values():
+        worst = max(results, key=lambda result: severity[result.status])
+        components.append(worst)
+    return SystemStatus(
+        overall_status=_worst([status.overall_status for status in statuses]),
+        checked_at=min(status.checked_at for status in statuses),
         components=components,
     )
 
@@ -460,19 +517,21 @@ def _is_postgresql(db: Session) -> bool:
     return bind.dialect.name == "postgresql"
 
 
-def _try_acquire_cache_refresh_lock(db: Session) -> bool:
+def _try_acquire_cache_refresh_lock(db: Session, key: str) -> bool:
     """
     Try to get a lock on the shared DB cache - if we can't get the lock,
     assume another process is already refreshing the cache.
     """
     if not _is_postgresql(db):
         return True
-    return bool(db.execute(select(func.pg_try_advisory_xact_lock(_CACHE_LOCK_ID))).scalar_one())
+    lock_id = int.from_bytes(blake2b(key.encode(), digest_size=8).digest(), signed=True)
+    return bool(db.execute(select(func.pg_try_advisory_xact_lock(lock_id))).scalar_one())
 
 
 def _open_incident(db: Session, status: SystemStatus, component: ProbeResult) -> None:
     db.add(
         SystemStatusIncident(
+            backend_id=status.backend.id if status.backend else None,
             component=component.name,
             status=component.status,
             started_at=status.checked_at,
@@ -497,6 +556,9 @@ def _update_incidents(db: Session, status: SystemStatus) -> None:
         open_incident = db.execute(
             select(SystemStatusIncident)
             .where(SystemStatusIncident.component == component.name)
+            .where(
+                SystemStatusIncident.backend_id == (status.backend.id if status.backend else None)
+            )
             .where(SystemStatusIncident.ended_at.is_(None))
             .order_by(SystemStatusIncident.started_at.desc())
             .limit(1)
@@ -519,18 +581,24 @@ def _update_incidents(db: Session, status: SystemStatus) -> None:
             db.add(open_incident)
 
 
-async def refresh_db_cache(db: Session, settings: Settings | None = None) -> SystemStatus:
-    """Run probes, replace the single shared DB cache row, and log incidents."""
+async def refresh_db_cache(
+    db: Session,
+    settings: Settings | None = None,
+    *,
+    scope: HealthScope = "seqera_api",
+) -> SystemStatus:
+    """Run probes, replace their scoped cache row, and log scoped incidents."""
     settings = settings or get_settings()
-    status = await collect_system_status(settings)
+    status = await collect_system_status(settings, scope=scope)
+    key = get_status_cache_key(scope)
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=settings.seqera.health_cache_ttl_seconds)
     payload = status.model_dump(mode="json")
 
-    row = db.get(SystemStatusCache, _CACHE_KEY)
+    row = db.get(SystemStatusCache, key)
     if row is None:
         row = SystemStatusCache(
-            key=_CACHE_KEY,
+            key=key,
             payload=payload,
             checked_at=status.checked_at,
             expires_at=expires_at,
@@ -554,55 +622,67 @@ async def get_system_status(
     force_refresh: bool = False,
     allow_stale: bool = True,
     settings: Settings | None = None,
+    scope: HealthScope | Literal["system"] = "system",
 ) -> SystemStatus:
     """Return the system status using the shared DB cache when available.
 
-    If ``db`` is None, this function runs the probes directly without caching.
+    System scope aggregates the shared API and enabled backends from the database.
+    An explicit API/backend scope can run without a database session or caching.
     """
     settings = settings or get_settings()
+    if scope == "system":
+        if db is None:
+            raise ValueError("Aggregating configured backend health requires a database session")
+        return await collect_configured_system_status(
+            db, settings=settings, force_refresh=force_refresh, allow_stale=allow_stale
+        )
+    key = get_status_cache_key(scope)
     if db is None:
-        return await collect_system_status(settings)
+        return await collect_system_status(settings, scope=scope)
 
     now = datetime.now(UTC)
-    row = db.get(SystemStatusCache, _CACHE_KEY)
+    row = db.get(SystemStatusCache, key)
     if row is not None:
         if row.is_fresh(now=now) and not force_refresh:
             return row.get_status()
 
-        is_locked_by_other = not _try_acquire_cache_refresh_lock(db)
+        is_locked_by_other = not _try_acquire_cache_refresh_lock(db, key)
         if is_locked_by_other:
             if allow_stale and not force_refresh:
                 return row.get_status()
-            return await collect_system_status(settings)
+            return await collect_system_status(settings, scope=scope)
     else:
-        is_locked_by_other = not _try_acquire_cache_refresh_lock(db)
+        is_locked_by_other = not _try_acquire_cache_refresh_lock(db, key)
         if is_locked_by_other:
-            return await collect_system_status(settings)
+            return await collect_system_status(settings, scope=scope)
 
     db.expire_all()
-    row = db.get(SystemStatusCache, _CACHE_KEY)
+    row = db.get(SystemStatusCache, key)
     now = datetime.now(UTC)
     if row is not None and not force_refresh and row.is_fresh(now=now):
         return row.get_status()
 
     try:
-        return await refresh_db_cache(db, settings)
+        return await refresh_db_cache(db, settings, scope=scope)
     except Exception:
         db.rollback()
         raise
 
 
-def get_cached_system_status(db: Session) -> SystemStatus | None:
+def get_cached_system_status(
+    db: Session, *, scope: HealthScope = "seqera_api"
+) -> SystemStatus | None:
     """Read-only: return the last cached status without ever running probes.
 
-    Job-submission gates (``is_seqera_available`` in the scheduler) use this
+    Job-submission gates in the scheduler use this
     instead of ``get_system_status`` so a slow/hung Seqera probe can't stall a
     submit_pending_jobs/launch_job tick - refreshing the cache is solely the
     job of the dedicated ``refresh_seqera_health_status`` scheduler job now.
     Returns None if the cache has never been populated yet (e.g. right after a
     fresh deploy, before that job's first run).
     """
-    row = db.get(SystemStatusCache, _CACHE_KEY)
+    key = get_status_cache_key(scope)
+    row = db.get(SystemStatusCache, key)
     return row.get_status() if row is not None else None
 
 
