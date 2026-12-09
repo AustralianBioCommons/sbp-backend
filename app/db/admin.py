@@ -46,6 +46,7 @@ from . import engine
 from .backend_admin import (
     BackendWorkflowSettingsAdmin,
     ComputeBackendAdmin,
+    NullableFieldsModelView,
     WorkflowRepoStatusAdmin,
 )
 from .models import BackendWorkflowSettings, ComputeBackend, WorkflowRepoStatus, job_queue
@@ -150,7 +151,7 @@ class AppUserAdmin(ModelView):
         return f"{obj.email}"
 
 
-class WorkflowAdmin(ModelView):
+class WorkflowAdmin(NullableFieldsModelView):
     fields = [
         "id",
         "name",
@@ -178,26 +179,13 @@ class WorkflowAdmin(ModelView):
         "description",
         "tool",
         "prerun_script_path",
+        "ref_database",
         "repo_staged_commit_sha",
         "repo_staging_status",
         "repo_gadi_path",
         "repo_staging_transfer_id",
         "repo_staging_error_message",
     )
-
-    def _nullify_empty_fields(self, obj: Any) -> None:
-        for field in self._NULLABLE_FIELDS:
-            value = getattr(obj, field, None)
-            if isinstance(value, str) and not value.strip():
-                setattr(obj, field, None)
-
-    async def before_create(self, request: Request, data: dict[str, Any], obj: Any) -> None:
-        _ = (request, data)
-        self._nullify_empty_fields(obj)
-
-    async def before_edit(self, request: Request, data: dict[str, Any], obj: Any) -> None:
-        _ = (request, data)
-        self._nullify_empty_fields(obj)
 
     async def repr(self, obj: Any, request: Request) -> str:
         return f"{obj.name}"
