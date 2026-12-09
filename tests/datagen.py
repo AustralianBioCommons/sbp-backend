@@ -23,6 +23,7 @@ from app.db.models.core import (
     WorkflowRun,
 )
 from app.db.models.job_queue import QueuedJob
+from app.db.models.system_status import SystemStatusCache, SystemStatusIncident
 from app.schemas.backend import (
     BackendLaunchConfig,
     ComputeBackendName,
@@ -33,6 +34,18 @@ from app.services.job_utils import UserJobListRow
 from app.services.workflow_repo_staging import RepositoryPreparation
 
 fake = Faker()
+
+
+class SystemStatusIncidentFactory(SQLAlchemyFactory[SystemStatusIncident]):
+    __check_model__ = False
+    __set_relationships__ = False
+    backend_id = None
+    ended_at = None
+
+
+class SystemStatusCacheFactory(SQLAlchemyFactory[SystemStatusCache]):
+    __check_model__ = False
+    __set_relationships__ = False
 
 
 def random_auth0_id() -> str:
