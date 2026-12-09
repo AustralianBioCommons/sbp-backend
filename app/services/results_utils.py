@@ -21,12 +21,14 @@ from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
 from ..db.models.core import DataTransfer, RunOutput, S3Object, WorkflowRun
+from ..schemas.backend import DataTransferMode
 from ..schemas.workflows.shared import (
     ResultDownloadItem,
     ResultLogEntry,
     WorkflowName,
     WorkflowTool,
 )
+from .data_movement import DataMovement, uses_native_data
 from .s3 import (
     S3ConfigurationError,
     S3ServiceError,
@@ -36,6 +38,7 @@ from .s3 import (
     read_s3_file,
     stream_s3_bytes,
 )
+from .s3 import s3_uri_to_key as s3_uri_to_key
 
 OutputCategory = Literal["report", "stats_csv", "pdb", "snapshot", "alignment", "pae", "usage"]
 
@@ -110,8 +113,8 @@ class WorkflowResultsSpec:
     def get_transfer_prefixes(self, run: WorkflowRun) -> list[str]:
         """Return run-scoped output prefixes that should be transferred from Gadi."""
         prefixes = _non_root_output_prefixes(run, self.get_prefixes(run))
-        # Also include the UsageReport.csv
-        if run.id:
+        backend = run.get_backend()
+        if run.id and backend.service_usage_enabled:
             prefixes.append(f"{run.id}/UsageReport.csv")
         return prefixes
 
@@ -480,20 +483,6 @@ def format_log_entries(entries: list[str] | None) -> list[ResultLogEntry]:
     return formatted
 
 
-def s3_uri_to_key(uri: str | None) -> str | None:
-    if not uri:
-        return None
-    value = uri.strip()
-    if not value:
-        return None
-    if not value.startswith("s3://"):
-        return value
-    parts = value.split("/", 3)
-    if len(parts) < 4:
-        return None
-    return parts[3].strip() or None
-
-
 def run_has_missing_required_categories(db: Session, run: WorkflowRun) -> bool:
     """Whether this run's currently recorded RunOutputs miss a required category."""
     try:
@@ -554,7 +543,10 @@ def _build_output_transfer_items(
         return []
 
     run_prefix = f"{run.id}/"
-    source_root = f"{settings.globus.output_dir}/{workflow_name}/{run.id}"
+    movement = DataMovement.for_run(run, settings)
+    if movement.mode == DataTransferMode.NATIVE:
+        return []
+    source_root = movement.output_location(run.id, workflow_name)
     items: list[OutputTransferItem] = []
     seen: set[tuple[str, str]] = set()
 
@@ -1233,7 +1225,7 @@ def _sync_run_output_records(
         output_transfer = next(
             (transfer for transfer in globus_transfers if transfer.covers(s3_object.uri)), None
         )
-        if output_transfer is None:
+        if output_transfer is None and not uses_native_data(run):
             output_transfer = DataTransfer(
                 workflow_run_id=run.id,
                 direction="output",

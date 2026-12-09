@@ -4,10 +4,6 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from ..schemas.workflows.shared import WorkflowUserDetails
-from .cluster_utils import COLABFOLD_PROCESS_OPTIONS, append_process_config
-from .workflow_config_fetcher import fetch_workflow_config
-
 WispsMode = Literal["g1-g2", "manual"]
 
 WISPS_WORKFLOW_MODES: dict[str, WispsMode] = {
@@ -35,20 +31,3 @@ def get_wisps_default_params(
 
 def get_wisps_config_profiles() -> list[str]:
     return ["singularity"]
-
-
-def get_wisps_config_text(
-    config_file_path: str,
-    *,
-    user_details: WorkflowUserDetails,
-    gadi_project: str = "yz52",
-) -> str:
-    """Read WISPS config and append accounting and ColabFold process overrides."""
-    base = fetch_workflow_config(config_file_path)
-
-    return append_process_config(
-        base,
-        user_details=user_details,
-        gadi_project=gadi_project,
-        process_options=COLABFOLD_PROCESS_OPTIONS,
-    )

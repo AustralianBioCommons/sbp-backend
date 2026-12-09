@@ -8,8 +8,7 @@ from textwrap import dedent, indent
 from ..config import Settings
 from ..schemas.workflows.shared import WorkflowUserDetails
 
-# Define any workflow/process specific clusteroptions here.
-# These will also need to be backend-specific when we implement multiple backends
+# Gadi PBS resource overrides, applied only when PBS configuration is enabled.
 COLABFOLD_PROCESS_OPTIONS = {
     "MMSEQS_COLABFOLDSEARCH": (
         "-l iointensive=2,ncpus=14,mem=128GB,"
@@ -22,18 +21,22 @@ def get_gadi_project(settings: Settings) -> str:
     return settings.seqera.gadi_project
 
 
+# TODO: need to make these overrides backend-specific. Might
+#   be easiest to have a dict keyed by backend ID
 def append_process_config(
     base: str,
     *,
     user_details: WorkflowUserDetails,
-    gadi_project: str,
+    gadi_project: str | None,
     process_options: Mapping[str, str] | None = None,
 ) -> str:
     """
     Append required cluster options to the workflow config, along with
     workflow/process specific options.
     """
-    required_options = f"-P {gadi_project} -A {user_details.get_encoded_account_details()}"
+    required_options = (
+        f"-P {gadi_project} " if gadi_project else ""
+    ) + f"-A {user_details.get_encoded_account_details()}"
 
     override = dedent(f"""
         process {{

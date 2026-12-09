@@ -8,18 +8,18 @@ version = "0.2.0"
 description = "Structural Biology Platform Backend API"
 requires-python = ">=3.14, <3.15"
 dependencies = [
-    "fastapi[standard]~=0.137.2",
-    "uvicorn[standard]~=0.54",
+    "fastapi[standard]~=0.165",
+    "uvicorn[standard]~=0.56",
     "python-dotenv~=1.2",
-    "httpx~=0.28",
-    "pydantic~=2.13",
+    "httpx~=0.29",
+    "pydantic~=2.14",
     "boto3>=1.43.123,<2.0",
     "python-multipart~=0.0.9",
     "pyyaml~=6.0",
-    "SQLAlchemy~=2.0.0",
+    "SQLAlchemy[asyncio]~=2.0.0",
     "alembic~=1.18",
     "psycopg[binary]~=3.1",
-    "cachetools~=5.5",
+    "cachetools~=8.0",
     "python-jose[cryptography]~=3.5",
     "starlette-admin~=0.16",
     "apscheduler>=3.11.3",
@@ -61,7 +61,7 @@ dev = [
     "polyfactory~=2.16",
     "respx~=0.21",
     "click~=8.1",
-    "sqlalchemy-data-model-visualizer~=0.1",
+    "graphviz~=0.21",
     "groovy-parser @ git+https://github.com/inab/python-groovy-parser.git@5e7f3a4e7dcc5fb2e186fe7ca30df260ce5efeb8",
     "faker>=40.1.0",
 ]
