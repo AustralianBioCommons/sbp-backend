@@ -1,7 +1,7 @@
 """Admin-only system status endpoint.
 
 Reports the runtime health of the components workflow submission depends on
-(Seqera API reachability + credentials, Gadi-backed compute environment). Returns
+(Seqera API reachability + credentials, configured compute backends). Returns
 verbose detail (latencies, last-error bodies, full compute-env JSON) and is gated
 behind admin access.
 
@@ -48,9 +48,9 @@ async def get_admin_system_status(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> SystemStatusAdminResponse:
-    """Return verbose, admin-only runtime health of the submission components."""
+    """Return the overall summary, shared API health, and each enabled backend's health."""
     status_obj = await health.get_system_status(db, force_refresh=refresh, settings=settings)
-    return SystemStatusAdminResponse.model_validate(health.to_admin_dict(status_obj, settings))
+    return health.to_admin_response(status_obj, settings)
 
 
 @router.get("/gadi-queue-status", response_model=GadiQueueStatusResponse)

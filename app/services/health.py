@@ -36,7 +36,10 @@ from ..schemas.health import (
     HealthBackend,
     HealthStatus,
     ProbeResult,
+    StatusObservationAdminResponse,
     SystemStatus,
+    SystemStatusAdminResponse,
+    SystemStatusOverview,
 )
 
 logger = logging.getLogger(__name__)
@@ -481,9 +484,11 @@ async def collect_configured_system_status(
     settings: Settings,
     force_refresh: bool = False,
     allow_stale: bool = True,
-) -> SystemStatus:
+) -> SystemStatusOverview:
     """Aggregate shared API health and enabled backends, using each scope's cache."""
-    backends = db.scalars(select(ComputeBackend).where(ComputeBackend.enabled)).all()
+    backends = db.scalars(
+        select(ComputeBackend).where(ComputeBackend.enabled).order_by(ComputeBackend.name)
+    ).all()
     statuses = []
     scopes: list[HealthScope] = ["seqera_api", *backends]
     for scope in scopes:
@@ -505,10 +510,12 @@ async def collect_configured_system_status(
     for results in by_component.values():
         worst = max(results, key=lambda result: severity[result.status])
         components.append(worst)
-    return SystemStatus(
+    return SystemStatusOverview(
         overall_status=_worst([status.overall_status for status in statuses]),
         checked_at=min(status.checked_at for status in statuses),
         components=components,
+        shared=statuses[0],
+        backends=statuses[1:],
     )
 
 
@@ -830,20 +837,15 @@ def to_downtime_dict(
     return {"windowHours": hours, "since": since, "until": until, "components": components}
 
 
-def to_admin_dict(status: SystemStatus, settings: Settings | None = None) -> dict[str, Any]:
-    """Verbose projection: includes raw probe detail and a CloudWatch link."""
-    return {
-        "overallStatus": status.overall_status,
-        "checkedAt": status.checked_at,
-        "components": [
-            {
-                "name": c.name,
-                "status": c.status,
-                "latencyMs": c.latency_ms,
-                "message": c.message,
-                "detail": c.detail,
-            }
-            for c in status.components
-        ],
-        "cloudwatchLogGroupUrl": _cloudwatch_log_group_url(settings),
-    }
+def to_admin_response(
+    status: SystemStatus, settings: Settings | None = None
+) -> SystemStatusAdminResponse:
+    """Verbose system summary with scoped observations and a CloudWatch link."""
+    result = SystemStatusAdminResponse.from_status(status)
+    result.cloudwatchLogGroupUrl = _cloudwatch_log_group_url(settings)
+    if isinstance(status, SystemStatusOverview):
+        result.shared = StatusObservationAdminResponse.from_status(status.shared)
+        result.backends = [
+            StatusObservationAdminResponse.from_status(backend) for backend in status.backends
+        ]
+    return result

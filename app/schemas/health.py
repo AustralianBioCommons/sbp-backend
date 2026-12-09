@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -43,6 +43,13 @@ class SystemStatus(BaseModel):
     checked_at: datetime
     components: list[ProbeResult]
     backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class SystemStatusOverview(SystemStatus):
+    """System summary retaining the shared and individual backend observations."""
+
+    shared: SystemStatus
+    backends: list[SystemStatus]
 
 
 class ComponentStatus(BaseModel):
@@ -112,13 +119,41 @@ class ComponentStatusDetail(ComponentStatus):
     )
 
 
-class SystemStatusAdminResponse(BaseModel):
-    """Verbose system status returned by GET /admin/api/system-status."""
+class StatusObservationAdminResponse(BaseModel):
+    """One shared or backend health observation, including admin probe details."""
 
     overallStatus: HealthStatus
     checkedAt: datetime
     components: list[ComponentStatusDetail]
     backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @classmethod
+    def from_status(cls, status: SystemStatus) -> Self:
+        """Project an internal observation into its typed admin response."""
+        return cls(
+            overallStatus=status.overall_status,
+            checkedAt=status.checked_at,
+            backend=status.backend,
+            components=[
+                ComponentStatusDetail(
+                    name=component.name,
+                    status=component.status,
+                    latencyMs=component.latency_ms,
+                    message=component.message,
+                    detail=component.detail,
+                )
+                for component in status.components
+            ],
+        )
+
+
+class SystemStatusAdminResponse(StatusObservationAdminResponse):
+    """System summary and scoped observations returned by GET /admin/api/system-status."""
+
+    shared: StatusObservationAdminResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    backends: list[StatusObservationAdminResponse] = Field(default_factory=list)
     cloudwatchLogGroupUrl: str | None = Field(
         default=None,
         description="One-click link to the backend CloudWatch log group, if configured",
