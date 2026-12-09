@@ -13,12 +13,15 @@ external monitoring as long as the caller presents an admin token.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..db.admin import require_admin_access
+from ..db.models.backends import ComputeBackend
+from ..schemas.backend import ComputeBackendName
 from ..schemas.health import (
     GadiPbsJobsResponse,
     GadiQueueStatusResponse,
@@ -120,13 +123,26 @@ async def get_admin_system_status_history(
         description="How many hours of downtime history to return",
     ),
     component: str | None = Query(default=None, description="Restrict to a single component name"),
+    scope: ComputeBackendName | Literal["system", "seqera_api"] = Query(
+        default="system", description="All history, shared Seqera API history, or a backend name"
+    ),
     db: Session = Depends(get_db),
 ) -> SystemStatusDowntimeResponse:
-    """Return per-component downtime incidents, so admins can see how frequently
+    """Return per-backend/component downtime incidents, so admins can see how frequently
     and for how long a component has been degraded/unhealthy over time."""
     until = datetime.now(UTC)
     since = until - timedelta(hours=hours)
-    incidents = health.get_incidents(db, since=since, until=until, component=component)
-    return SystemStatusDowntimeResponse.model_validate(
-        health.to_downtime_dict(incidents, since=since, until=until, hours=hours)
+    history_scope: health.HealthScope | Literal["system"]
+    if isinstance(scope, ComputeBackendName):
+        backend = ComputeBackend.get_by_name(db, scope)
+        if backend is None:
+            raise HTTPException(status_code=404, detail=f"Compute backend '{scope}' was not found.")
+        history_scope = backend
+    else:
+        history_scope = scope
+    incidents = health.get_incidents(
+        db, since=since, until=until, component=component, scope=history_scope
+    )
+    return health.to_downtime_response(
+        incidents, since=since, until=until, hours=hours, scope=history_scope
     )

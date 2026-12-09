@@ -17,14 +17,16 @@ import asyncio
 import logging
 import secrets
 import time
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from ..config import ComputeBackendSettings, Settings, get_settings
 from ..db.models.backends import ComputeBackend
@@ -33,12 +35,16 @@ from ..schemas.health import (
     COMPONENT_COMPUTE_ENV,
     COMPONENT_SEQERA_API,
     COMPONENT_TOWER_AGENT,
+    ComponentDowntime,
+    ComponentDowntimeSummary,
+    ComponentIncident,
     HealthBackend,
     HealthStatus,
     ProbeResult,
     StatusObservationAdminResponse,
     SystemStatus,
     SystemStatusAdminResponse,
+    SystemStatusDowntimeResponse,
     SystemStatusOverview,
 )
 
@@ -501,10 +507,10 @@ async def collect_configured_system_status(
                 allow_stale=allow_stale,
             )
         )
-    by_component: dict[str, list[ProbeResult]] = {}
+    by_component: defaultdict[str, list[ProbeResult]] = defaultdict(list)
     for status in statuses:
         for component in status.components:
-            by_component.setdefault(component.name, []).append(component)
+            by_component[component.name].append(component)
     components = []
     severity = {"healthy": 0, "degraded": 1, "unhealthy": 2}
     for results in by_component.values():
@@ -758,83 +764,119 @@ def get_incidents(
     since: datetime,
     until: datetime,
     component: str | None = None,
+    scope: HealthScope | Literal["system"] = "system",
 ) -> list[SystemStatusIncident]:
-    """Return incidents overlapping ``[since, until]``, oldest first.
+    """Return incidents for all scopes, shared API health, or one backend.
 
     An incident overlaps the window if it started at/before ``until`` and
     either is still open (``ended_at IS NULL``) or ended at/after ``since``.
+    Backend scope includes disabled backends. Shared API scope excludes legacy
+    compute incidents that have no backend attribution.
     """
-    stmt = select(SystemStatusIncident).where(
-        SystemStatusIncident.started_at <= until,
-        or_(
-            SystemStatusIncident.ended_at.is_(None),
-            SystemStatusIncident.ended_at >= since,
-        ),
+    stmt = (
+        select(SystemStatusIncident)
+        .options(joinedload(SystemStatusIncident.backend))
+        .where(
+            SystemStatusIncident.started_at <= until,
+            or_(
+                SystemStatusIncident.ended_at.is_(None),
+                SystemStatusIncident.ended_at >= since,
+            ),
+        )
     )
     if component:
         stmt = stmt.where(SystemStatusIncident.component == component)
-    stmt = stmt.order_by(SystemStatusIncident.component, SystemStatusIncident.started_at)
+    if isinstance(scope, ComputeBackend):
+        stmt = stmt.where(SystemStatusIncident.backend_id == scope.id)
+    elif scope == "seqera_api":
+        stmt = stmt.where(
+            SystemStatusIncident.backend_id.is_(None),
+            SystemStatusIncident.component == COMPONENT_SEQERA_API,
+        )
+    stmt = stmt.order_by(
+        SystemStatusIncident.backend_id.asc().nulls_first(),
+        SystemStatusIncident.component,
+        SystemStatusIncident.started_at,
+        SystemStatusIncident.id,
+    )
     return list(db.execute(stmt).scalars())
-
-
-def _clipped_downtime_seconds(
-    incident: SystemStatusIncident, *, since: datetime, until: datetime
-) -> float:
-    """Downtime contributed by ``incident`` within ``[since, until]``.
-
-    Incidents that started before ``since`` or are still ongoing (``ended_at``
-    is None, so it counts as down through ``until``) are clipped to the window
-    so a long-running outage doesn't over-count time outside the query range.
-    """
-    start = max(_as_utc(incident.started_at), since)
-    end = min(_as_utc(incident.ended_at) if incident.ended_at is not None else until, until)
-    return max((end - start).total_seconds(), 0.0)
 
 
 def _summarize_downtime(
     incidents: list[SystemStatusIncident], *, since: datetime, until: datetime
-) -> dict[str, Any]:
-    downtime_seconds = sum(
-        _clipped_downtime_seconds(incident, since=since, until=until) for incident in incidents
+) -> ComponentDowntimeSummary:
+    """Count the union of outage intervals, clipped to the requested window."""
+    since, until = _as_utc(since), _as_utc(until)
+    intervals = sorted(
+        (
+            max(_as_utc(incident.started_at), since),
+            min(_as_utc(incident.ended_at) if incident.ended_at is not None else until, until),
+        )
+        for incident in incidents
     )
+    downtime_seconds = 0.0
+    covered_until = since
+    for start, end in intervals:
+        downtime_seconds += max((end - max(start, covered_until)).total_seconds(), 0.0)
+        covered_until = max(covered_until, end)
     window_seconds = max((until - since).total_seconds(), 0.0)
     uptime_percent = (
         round(max(window_seconds - downtime_seconds, 0.0) / window_seconds * 100, 2)
         if window_seconds
         else 100.0
     )
-    return {
-        "incidentCount": len(incidents),
-        "downtimeSeconds": round(downtime_seconds, 2),
-        "uptimePercent": uptime_percent,
-    }
+    return ComponentDowntimeSummary(
+        incidentCount=len(incidents),
+        downtimeSeconds=round(downtime_seconds, 2),
+        uptimePercent=uptime_percent,
+    )
 
 
-def to_downtime_dict(
-    incidents: list[SystemStatusIncident], *, since: datetime, until: datetime, hours: int
-) -> dict[str, Any]:
-    """Group flat incident rows by component into the admin downtime response shape."""
-    by_component: dict[str, list[SystemStatusIncident]] = {}
+def to_downtime_response(
+    incidents: list[SystemStatusIncident],
+    *,
+    since: datetime,
+    until: datetime,
+    hours: int,
+    scope: HealthScope | Literal["system"] = "system",
+) -> SystemStatusDowntimeResponse:
+    """Keep each backend/component history separate, including its backend identity."""
+    by_component: defaultdict[tuple[UUID | None, str], list[SystemStatusIncident]] = defaultdict(
+        list
+    )
     for incident in incidents:
-        by_component.setdefault(incident.component, []).append(incident)
+        by_component[(incident.backend_id, incident.component)].append(incident)
 
-    components = [
-        {
-            "name": name,
-            "summary": _summarize_downtime(rows, since=since, until=until),
-            "incidents": [
-                {
-                    "status": row.status,
-                    "startedAt": row.started_at,
-                    "endedAt": row.ended_at,
-                    "message": row.message,
-                }
-                for row in rows
-            ],
-        }
-        for name, rows in by_component.items()
-    ]
-    return {"windowHours": hours, "since": since, "until": until, "components": components}
+    components = []
+    for (_, name), rows in by_component.items():
+        backend = rows[0].backend
+        components.append(
+            ComponentDowntime(
+                name=name,
+                backend=HealthBackend(id=backend.id, name=backend.name) if backend else None,
+                summary=_summarize_downtime(rows, since=since, until=until),
+                incidents=[
+                    ComponentIncident(
+                        status=cast(HealthStatus, row.status),
+                        startedAt=row.started_at,
+                        endedAt=row.ended_at,
+                        message=row.message,
+                    )
+                    for row in rows
+                ],
+            )
+        )
+    return SystemStatusDowntimeResponse(
+        windowHours=hours,
+        since=since,
+        until=until,
+        components=components,
+        backend=(
+            HealthBackend(id=scope.id, name=scope.name)
+            if isinstance(scope, ComputeBackend)
+            else None
+        ),
+    )
 
 
 def to_admin_response(

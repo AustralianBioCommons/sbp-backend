@@ -254,15 +254,16 @@ class ComponentDowntimeSummary(BaseModel):
 
 
 class ComponentDowntime(BaseModel):
-    """Downtime incidents and summary for a single component."""
+    """Downtime incidents and summary for a single backend/component pair."""
 
     name: str
     summary: ComponentDowntimeSummary
     incidents: list[ComponentIncident]
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SystemStatusDowntimeResponse(BaseModel):
-    """Verbose per-component downtime returned by GET /admin/api/system-status/history."""
+    """Backend/component downtime returned by GET /admin/api/system-status/history."""
 
     windowHours: int
     since: datetime

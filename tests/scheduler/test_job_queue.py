@@ -66,7 +66,7 @@ def test_submit_pending_jobs_skips_when_seqera_unavailable(
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
     monkeypatch.setattr(
         scheduler_jobs,
-        "is_seqera_available",
+        "is_seqera_api_available",
         lambda db_session, **_kwargs: checked_sessions.append(db_session) or False,
     )
 
@@ -100,7 +100,10 @@ def test_submit_pending_jobs_schedules_only_due_pending_jobs(
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db_session, **_kwargs: True)
+    monkeypatch.setattr(
+        scheduler_jobs, "is_seqera_api_available", lambda _db_session, **_kwargs: True
+    )
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         scheduler_jobs,
         "get_available_workflow_capacity",
@@ -139,7 +142,10 @@ def test_submit_pending_jobs_skips_jobs_already_scheduled(
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db_session, **_kwargs: True)
+    monkeypatch.setattr(
+        scheduler_jobs, "is_seqera_api_available", lambda _db_session, **_kwargs: True
+    )
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         scheduler_jobs,
         "get_available_workflow_capacity",
@@ -166,7 +172,10 @@ def test_submit_pending_jobs_skips_when_no_gadi_capacity(
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db_session, **_kwargs: True)
+    monkeypatch.setattr(
+        scheduler_jobs, "is_seqera_api_available", lambda _db_session, **_kwargs: True
+    )
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         scheduler_jobs, "get_available_workflow_capacity", lambda _db_session, **_kwargs: 0
     )
@@ -190,7 +199,10 @@ def test_submit_pending_jobs_caps_submissions_to_available_capacity(
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db_session, **_kwargs: True)
+    monkeypatch.setattr(
+        scheduler_jobs, "is_seqera_api_available", lambda _db_session, **_kwargs: True
+    )
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         scheduler_jobs, "get_available_workflow_capacity", lambda _db_session, **_kwargs: 2
     )
@@ -219,7 +231,10 @@ def test_submit_pending_jobs_reschedules_due_launching_jobs(
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db_session, **_kwargs: True)
+    monkeypatch.setattr(
+        scheduler_jobs, "is_seqera_api_available", lambda _db_session, **_kwargs: True
+    )
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         scheduler_jobs, "get_available_workflow_capacity", lambda _db_session, **_kwargs: 1
     )
@@ -371,7 +386,10 @@ def test_submit_pending_jobs_skips_when_pbs_snapshot_unavailable(
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db_session, **_kwargs: True)
+    monkeypatch.setattr(
+        scheduler_jobs, "is_seqera_api_available", lambda _db_session, **_kwargs: True
+    )
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs.gadi_pbs_jobs, "get_pbs_jobs", _get_pbs_jobs)
 
     scheduler_jobs.submit_pending_jobs()
@@ -423,7 +441,8 @@ def test_submission_applies_each_backends_capacity_independently(
     _create_queued_job(backend=backend, status="submitted")
     scheduler = _make_scheduler()
     monkeypatch.setattr(scheduler_jobs, "SCHEDULER", scheduler)
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     check = mocker.Mock(
         side_effect=GadiPbsJobsError("missing") if gadi_capacity == "unavailable" else None,
         return_value=gadi_capacity,
