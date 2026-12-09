@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/AustralianBioCommons/sbp-backend/compare/v0.2.0...v0.3.0) (2026-12-09)
+
+
+### Features
+
+* use new ComputeBackend models for workflow launch (SBP-722) ([b21b044](https://github.com/AustralianBioCommons/sbp-backend/commit/b21b0443d5a746f1acceffdddec40189b109d0b4))
+
+
+### Bug Fixes
+
+* set empty fields to null when editing in admin (SBP-722) ([#230](https://github.com/AustralianBioCommons/sbp-backend/issues/230)) ([b287ba9](https://github.com/AustralianBioCommons/sbp-backend/commit/b287ba9107d3e71a8b5339ae587eb70027a5c7b5))
+* set empty fields to null when editing in admin (SBP-722) ([#230](https://github.com/AustralianBioCommons/sbp-backend/issues/230)) ([dfa5831](https://github.com/AustralianBioCommons/sbp-backend/commit/dfa583161b51054a0dff7adf02196001c7dd7e54))
+* sqlalchemy has to stay pinned to 2.0 for now ([2d2992b](https://github.com/AustralianBioCommons/sbp-backend/commit/2d2992b00285d93f4b388c4106edcf00a393d631))
+
 ## [0.2.0](https://github.com/AustralianBioCommons/sbp-backend/compare/v0.1.2...v0.2.0) (2026-12-07)
 
 
