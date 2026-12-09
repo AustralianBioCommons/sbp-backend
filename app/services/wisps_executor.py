@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..db.models import ComputeBackend, QueuedJob, WorkflowRun
-from ..schemas.backend import BackendLaunchConfig, ComputeBackendName, RepositoryTransferMode
+from ..schemas.backend import BackendLaunchConfig, ComputeBackendName
 from ..schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, WorkflowUserDetails
 from .cluster_utils import COLABFOLD_PROCESS_OPTIONS
 from .compute_backends import validate_backend_launch_config
@@ -99,8 +99,8 @@ async def prepare_wisps_workflow(
         prerun_script_path=None,
         repo_checkout_path=repository.location,
         repo_url=workflow.repo_url,
-        module_loads=DEFAULT_MODULE_LOADS if backend.name == ComputeBackendName.GADI else [],
-        offline=repository.mode == RepositoryTransferMode.GLOBUS,
+        module_loads=DEFAULT_MODULE_LOADS,
+        offline=backend.name == ComputeBackendName.GADI,
     )
     if launch_config.ref_database_dir:
         prerun_script += f"\nexport PF_DB_BASE_DIR={shlex.quote(launch_config.ref_database_dir)}\n"

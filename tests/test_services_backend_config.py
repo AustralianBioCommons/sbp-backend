@@ -12,6 +12,7 @@ from app.services.compute_backends import (
     resolve_backend_launch_config,
     validate_backend_launch_config,
 )
+from app.services.launch_payloads import DEFAULT_MODULE_LOADS
 from app.services.proteindj_executor import prepare_proteindj_workflow
 from app.services.proteinfold_executor import prepare_proteinfold_workflow
 from app.services.seqera_errors import WorkflowLaunchError
@@ -241,11 +242,13 @@ async def test_preparation_uses_backend_config(
         assert "/backend/output/" in payload["paramsText"]
     assert "// backend-specific configuration" in payload["configText"]
     assert ("clusterOptions" in payload["configText"]) == (name == ComputeBackendName.GADI)
-    assert ("module load" in payload["preRunScript"]) == (name == ComputeBackendName.GADI)
-    assert ("NXF_OFFLINE" in payload["preRunScript"]) == (
-        repo_mode == RepositoryTransferMode.GLOBUS
+    assert [
+        line for line in payload["preRunScript"].splitlines() if line.startswith("module load ")
+    ] == [f"module load {module}" for module in DEFAULT_MODULE_LOADS]
+    assert ("NXF_OFFLINE" in payload["preRunScript"]) == (name == ComputeBackendName.GADI)
+    assert ("NXF_ASSETS" in payload["preRunScript"]) == (
+        name == ComputeBackendName.GADI and repo_mode == RepositoryTransferMode.GLOBUS
     )
-    assert ("NXF_ASSETS" in payload["preRunScript"]) == (repo_mode == RepositoryTransferMode.GLOBUS)
     if workflow_name != "de-novo-design":
         assert shlex.quote("/backend/db with spaces") in payload["preRunScript"]
         if name == ComputeBackendName.GADI:

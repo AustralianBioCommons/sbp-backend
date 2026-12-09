@@ -1987,12 +1987,12 @@ def test_launch_prepares_proteindj_with_resolved_backend_config(
     assert job.repository_transfer == repo_mode
     assert job.launch_payload["pipeline"] == workflow.repo_url
     assert job.launch_payload["revision"] == workflow.default_revision
+    assert "export NXF_OFFLINE=true" in job.launch_payload["preRunScript"]
     if repo_mode == RepositoryTransferMode.NATIVE:
         resolve.assert_not_called()
         assert job.repository_location is None
         assert job.repository_ready
         assert test_db.scalar(select(func.count()).select_from(WorkflowRepoStatus)) == 0
-        assert "NXF_OFFLINE" not in job.launch_payload["preRunScript"]
         assert "NXF_ASSETS" not in job.launch_payload["preRunScript"]
         assert "chmod +x" not in job.launch_payload["preRunScript"]
     else:

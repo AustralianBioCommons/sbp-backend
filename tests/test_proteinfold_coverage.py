@@ -528,7 +528,6 @@ def test_get_executor_script_loads_modules():
         prerun_script_path=None,
         repo_checkout_path="/test/workflow_repos/owner-repo/abc123.git",
         repo_url="https://github.com/test-owner/test-repo",
-        module_loads=["singularity", "nextflow"],
     )
     assert "module load singularity" in script
     assert "module load nextflow" in script

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..db.models import ComputeBackend, QueuedJob, WorkflowRun
-from ..schemas.backend import BackendLaunchConfig, ComputeBackendName, RepositoryTransferMode
+from ..schemas.backend import BackendLaunchConfig, ComputeBackendName
 from ..schemas.workflows.de_novo_design import ProteinDjFormData
 from ..schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, WorkflowUserDetails
 from .compute_backends import validate_backend_launch_config
@@ -133,8 +133,8 @@ async def prepare_proteindj_workflow(  # pylint: disable=too-many-locals
         prerun_script_path=workflow.prerun_script_path,
         repo_checkout_path=repository.location,
         repo_url=workflow.repo_url,
-        module_loads=DEFAULT_MODULE_LOADS if backend.name == ComputeBackendName.GADI else [],
-        offline=repository.mode == RepositoryTransferMode.GLOBUS,
+        module_loads=DEFAULT_MODULE_LOADS,
+        offline=backend.name == ComputeBackendName.GADI,
     )
 
     return QueuedJob.create_for_launch(

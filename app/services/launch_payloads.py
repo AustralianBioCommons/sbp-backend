@@ -75,7 +75,8 @@ def get_executor_script(
             f'[ -d "{working_checkout_bin}" ] && '
             f'find "{working_checkout_bin}" -type f -exec chmod +x {{}} +'
         )
-    lines.extend(f"module load {module}" for module in module_loads or [])
+    modules = DEFAULT_MODULE_LOADS if module_loads is None else module_loads
+    lines.extend(f"module load {module}" for module in modules)
 
     header = "\n".join(lines) + "\n"
     body = fetch_workflow_config(prerun_script_path) if prerun_script_path else ""
