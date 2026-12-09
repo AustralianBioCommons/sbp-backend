@@ -70,6 +70,55 @@ def test_incidents_can_be_attributed_to_distinct_backends(test_db, persistent_mo
         assert incident.backend == backend
 
 
+def test_closing_disabled_backend_incidents_preserves_other_history(test_db, persistent_models):
+    enabled = ComputeBackendFactory.create_sync(name="gadi", enabled=True)
+    disabled = ComputeBackendFactory.create_sync(name="setonix", enabled=False)
+    now = datetime.now(UTC)
+    closed_at = now - timedelta(hours=1)
+    closed = SystemStatusIncidentFactory.create_sync(
+        backend=disabled,
+        status="unhealthy",
+        started_at=now - timedelta(hours=2),
+        ended_at=closed_at,
+    )
+    open_incidents = [
+        SystemStatusIncidentFactory.create_sync(
+            backend=backend,
+            component=component,
+            status=status,
+            message="original diagnostic",
+            started_at=now - timedelta(minutes=30),
+            ended_at=None,
+        )
+        for backend, component, status in [
+            (None, "seqera_api", "unhealthy"),
+            (enabled, "seqera_compute_env", "unhealthy"),
+            (enabled, "seqera_tower_agent", "unhealthy"),
+            (disabled, "seqera_compute_env", "degraded"),
+            (disabled, "seqera_tower_agent", "unhealthy"),
+        ]
+    ]
+    original_states = {incident.id: incident.status for incident in open_incidents}
+    SystemStatusIncident.close_for_disabled_backends(test_db, ended_at=now)
+    test_db.commit()
+    for incident in open_incidents:
+        test_db.refresh(incident)
+        assert incident.status == original_states[incident.id]
+        assert incident.message == "original diagnostic"
+        if incident.backend_id == disabled.id:
+            assert incident.ended_at.replace(tzinfo=UTC) == now
+        else:
+            assert incident.ended_at is None
+    test_db.refresh(closed)
+    assert closed.ended_at.replace(tzinfo=UTC) == closed_at
+    SystemStatusIncident.close_for_disabled_backends(test_db, ended_at=now + timedelta(minutes=5))
+    test_db.commit()
+    for incident in open_incidents:
+        if incident.backend_id == disabled.id:
+            test_db.refresh(incident)
+            assert incident.ended_at.replace(tzinfo=UTC) == now
+
+
 @pytest.mark.parametrize("invalid_reference", [False, True])
 def test_incident_foreign_key_preserves_backend_attribution(
     test_db, persistent_models, invalid_reference

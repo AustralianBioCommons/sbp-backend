@@ -15,6 +15,7 @@ from ..config import Settings, get_settings
 from ..db.models import ComputeBackend, WorkflowRepoStatus
 from ..db.models.core import AppUser, DataTransfer, WorkflowRun
 from ..db.models.job_queue import QueuedJob
+from ..db.models.system_status import SystemStatusIncident
 from ..routes.dependencies import get_db
 from ..schemas.backend import ComputeBackendName
 from ..schemas.workflows.shared import TERMINAL_SEQERA_STATUSES, WorkflowName
@@ -204,6 +205,10 @@ def refresh_seqera_health_status(
     if dry_run:
         logger.info("Dry run - not probing Seqera or refreshing the health cache")
         return
+    # Close incidents for any backends that have been disabled
+    SystemStatusIncident.close_for_disabled_backends(db_session, ended_at=datetime.now(UTC))
+    # Persist monitoring cessation even if the following API probe fails.
+    db_session.commit()
     settings = get_settings()
     status = asyncio.run(
         health.get_system_status(
@@ -251,9 +256,8 @@ def launch_job(job_id: UUID, dry_run: bool = False, *, db_session: Session | Non
     if backend is None:
         logger.warning(f"Skipping job {job_id}: backend not recorded.")
         return
-    ok_to_launch = (
-        is_seqera_api_available(db_session, settings=settings)
-        and is_backend_available(db_session, backend, settings=settings)
+    ok_to_launch = is_seqera_api_available(db_session, settings=settings) and is_backend_available(
+        db_session, backend, settings=settings
     )
     if not ok_to_launch:
         logger.warning("Skipping job launching while system status is unhealthy.")

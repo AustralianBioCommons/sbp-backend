@@ -4,8 +4,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, Text, update
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from ...schemas.health import SystemStatus
 from .. import Base
@@ -53,7 +53,8 @@ class SystemStatusIncident(Base):
     """
     One row per downtime period for a monitored component: opened when a probe
     first reports ``degraded``/``unhealthy``, closed when it next reports
-    ``healthy``. Healthy checks are never recorded, so storage scales with the
+    ``healthy`` or monitoring stops because its backend is disabled.
+    Healthy checks are never recorded, so storage scales with the
     number of actual outages rather than with polling frequency.
 
     backend_id is null for shared components
@@ -80,3 +81,12 @@ class SystemStatusIncident(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @classmethod
+    def close_for_disabled_backends(cls, session: Session, *, ended_at: datetime) -> None:
+        """End open backend incidents without changing their severity or diagnostics."""
+        session.execute(
+            update(cls)
+            .where(cls.ended_at.is_(None), cls.backend.has(enabled=False))
+            .values(ended_at=ended_at)
+        )

@@ -12,6 +12,7 @@ from tests.datagen import (
     ComputeBackendFactory,
     QueuedJobFactory,
     SystemStatusCacheFactory,
+    SystemStatusIncidentFactory,
     WorkflowFactory,
     WorkflowRunFactory,
 )
@@ -179,3 +180,46 @@ def test_refresh_keeps_other_backends_running_after_probe_error(test_db, health_
     assert {call.kwargs["scope"].id for call in probe.await_args_list[1:]} == {
         backend.id for backend in health_scopes
     }
+
+
+@pytest.mark.parametrize("api_error", [False, True])
+def test_refresh_closes_disabled_backend_incidents_even_when_api_probe_fails(
+    test_db, persistent_models, mocker, api_error
+):
+    backend = ComputeBackendFactory.create_sync(name="setonix", enabled=True)
+    incident = SystemStatusIncidentFactory.create_sync(
+        backend=backend,
+        status="unhealthy",
+        started_at=datetime.now(UTC) - timedelta(hours=1),
+        ended_at=None,
+    )
+    backend.enabled = False
+    test_db.commit()
+    before = datetime.now(UTC)
+    probe = mocker.patch.object(
+        jobs.health,
+        "get_system_status",
+        return_value=SystemStatus(overall_status="healthy", checked_at=before, components=[]),
+        side_effect=RuntimeError("API probe failed") if api_error else None,
+    )
+    if api_error:
+        with pytest.raises(RuntimeError, match="API probe failed"):
+            jobs.refresh_seqera_health_status(db_session=test_db)
+        test_db.rollback()
+    else:
+        jobs.refresh_seqera_health_status(db_session=test_db)
+    test_db.refresh(incident)
+    assert before <= incident.ended_at.replace(tzinfo=UTC) <= datetime.now(UTC)
+    assert incident.status == "unhealthy"
+    probe.assert_awaited_once()
+    assert probe.await_args.kwargs["scope"] == "seqera_api"
+
+
+def test_dry_run_does_not_close_disabled_backend_incidents(test_db, persistent_models, mocker):
+    backend = ComputeBackendFactory.create_sync(name="setonix", enabled=False)
+    incident = SystemStatusIncidentFactory.create_sync(backend=backend, ended_at=None)
+    probe = mocker.patch.object(jobs.health, "get_system_status")
+    jobs.refresh_seqera_health_status(db_session=test_db, dry_run=True)
+    test_db.refresh(incident)
+    assert incident.ended_at is None
+    probe.assert_not_called()

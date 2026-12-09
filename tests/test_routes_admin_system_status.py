@@ -15,6 +15,7 @@ from app.db.models.system_status import SystemStatusIncident
 from app.routes.system_status import router as system_status_router
 from app.schemas.health import ProbeResult, SystemStatus
 from app.services import gadi_pbs_jobs, health, seqera
+from tests.datagen import ComputeBackendFactory, SystemStatusCacheFactory
 
 DB_ADMIN_REQUIRED_ENV = {
     "AUTH_DOMAIN": "example.auth.test",
@@ -75,6 +76,76 @@ def test_admin_system_status_returns_verbose_payload(monkeypatch: MonkeyPatch):
     assert "ERRORED" in ce["message"]
     # Verbose detail (admin-only) includes the raw compute-env JSON.
     assert ce["detail"]["computeEnv"]["status"] == "ERRORED"
+
+
+@pytest.mark.parametrize("disabled", [None, "gadi", "all"])
+def test_admin_system_status_preserves_shared_and_backend_observations(
+    client, test_db, persistent_models, mocker, disabled
+):
+    client.app.dependency_overrides[require_admin_access] = lambda: {"sub": "auth0|admin"}
+    now = datetime.now(UTC)
+    scopes = {"seqera_api": None}
+    for name in ("setonix", "gadi"):
+        scopes[name] = ComputeBackendFactory.create_sync(
+            name=name, enabled=disabled not in (name, "all")
+        )
+    observations = {}
+    for index, (name, backend) in enumerate(scopes.items()):
+        state = "unhealthy" if name == "gadi" else "healthy"
+        checked_at = now - timedelta(minutes=index + 1)
+        observations[name] = {
+            "overall_status": state,
+            "checked_at": checked_at.isoformat(),
+            "components": [
+                {
+                    "name": "seqera_compute_env" if backend else "seqera_api",
+                    "status": state,
+                    "latency_ms": 100 + index,
+                    "detail": {"source": name},
+                }
+            ],
+        }
+        if backend is not None:
+            observations[name]["backend"] = {"id": str(backend.id), "name": backend.name}
+        SystemStatusCacheFactory.create_sync(
+            key=health.get_status_cache_key(backend if backend else "seqera_api"),
+            payload=observations[name],
+            checked_at=checked_at,
+            expires_at=now + timedelta(minutes=5),
+            updated_at=now,
+        )
+    probe = mocker.patch.object(health, "collect_system_status")
+    response = client.get("/admin/api/system-status")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    expected_names = sorted(
+        name for name, backend in scopes.items() if backend is not None and backend.enabled
+    )
+    assert [status["backend"]["name"] for status in body["backends"]] == expected_names
+    assert body["shared"]["overallStatus"] == "healthy"
+    assert "backend" not in body["shared"]
+    assert body["shared"]["components"][0]["name"] == "seqera_api"
+    for name, observation in [("seqera_api", body["shared"])] + [
+        (status["backend"]["name"], status) for status in body["backends"]
+    ]:
+        original = observations[name]
+        assert observation["overallStatus"] == original["overall_status"]
+        assert datetime.fromisoformat(observation["checkedAt"]) == datetime.fromisoformat(
+            original["checked_at"]
+        )
+        assert observation["components"][0]["latencyMs"] == original["components"][0]["latency_ms"]
+        assert observation["components"][0]["detail"] == {"source": name}
+        if name != "seqera_api":
+            assert observation["backend"]["id"] == str(scopes[name].id)
+    assert body["overallStatus"] == ("unhealthy" if "gadi" in expected_names else "healthy")
+    assert datetime.fromisoformat(body["checkedAt"]) == min(
+        datetime.fromisoformat(observations[name]["checked_at"])
+        for name in ["seqera_api", *expected_names]
+    )
+    assert {component["name"] for component in body["components"]} == (
+        {"seqera_api", "seqera_compute_env"} if expected_names else {"seqera_api"}
+    )
+    probe.assert_not_called()
 
 
 def test_admin_system_status_requires_admin():
