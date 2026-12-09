@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
+
+from .backend import ComputeBackendName
 
 # Component identifiers (kept stable: they are consumed by the portal banner and
 # the admin dashboard, and used as CloudWatch metric dimensions).
@@ -14,6 +17,13 @@ COMPONENT_COMPUTE_ENV = "seqera_compute_env"
 COMPONENT_TOWER_AGENT = "seqera_tower_agent"
 
 HealthStatus = Literal["healthy", "degraded", "unhealthy"]
+
+
+class HealthBackend(BaseModel):
+    """Backend identity for a scoped health observation or history response."""
+
+    id: UUID
+    name: ComputeBackendName
 
 
 class ProbeResult(BaseModel):
@@ -32,6 +42,7 @@ class SystemStatus(BaseModel):
     overall_status: HealthStatus
     checked_at: datetime
     components: list[ProbeResult]
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ComponentStatus(BaseModel):
@@ -53,6 +64,7 @@ class SystemStatusResponse(BaseModel):
     overallStatus: HealthStatus
     checkedAt: datetime
     components: list[ComponentStatus]
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ComponentsHealthResponse(BaseModel):
@@ -66,6 +78,7 @@ class ComponentsHealthResponse(BaseModel):
 
     overallStatus: HealthStatus
     checkedAt: datetime
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     message: str | None = Field(
         default=None,
         description=("User-facing notice shown when not healthy; null when everything is healthy"),
@@ -80,6 +93,7 @@ class AgentHealthResponse(BaseModel):
 
     status: HealthStatus
     checkedAt: datetime
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     message: str | None = Field(
         default=None, description="Short human-readable reason when not healthy"
     )
@@ -104,6 +118,7 @@ class SystemStatusAdminResponse(BaseModel):
     overallStatus: HealthStatus
     checkedAt: datetime
     components: list[ComponentStatusDetail]
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
     cloudwatchLogGroupUrl: str | None = Field(
         default=None,
         description="One-click link to the backend CloudWatch log group, if configured",
@@ -218,3 +233,4 @@ class SystemStatusDowntimeResponse(BaseModel):
     since: datetime
     until: datetime
     components: list[ComponentDowntime]
+    backend: HealthBackend | None = Field(default=None, exclude_if=lambda value: value is None)
