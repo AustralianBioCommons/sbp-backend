@@ -247,9 +247,14 @@ def launch_job(job_id: UUID, dry_run: bool = False, *, db_session: Session | Non
         logger.info(f"Skipping job {job_id}: launch reservation is not due yet.")
         return
 
-    # TODO: need health checks for each backend implemented: need to check
-    #   the backend for the current job here.
-    ok_to_launch = is_seqera_available(db_session, settings=settings)
+    backend = job.workflow_run.backend
+    if backend is None:
+        logger.warning(f"Skipping job {job_id}: backend not recorded.")
+        return
+    ok_to_launch = (
+        is_seqera_api_available(db_session, settings=settings)
+        and is_backend_available(db_session, backend, settings=settings)
+    )
     if not ok_to_launch:
         logger.warning("Skipping job launching while system status is unhealthy.")
         if not dry_run:
@@ -450,8 +455,7 @@ def submit_pending_jobs(dry_run: bool = False, *, db_session: Session | None = N
     db_session = require_scheduler_db_session(db_session)
     logger.info("Checking for pending jobs...")
     settings = get_settings()
-    # TODO: Need backend-specific health checks here instead of just a broad check
-    ok_to_launch = is_seqera_available(db_session, settings=settings)
+    ok_to_launch = is_seqera_api_available(db_session, settings=settings)
     if not ok_to_launch:
         logger.warning("Skipping pending job submission while system status is unhealthy.")
         return
@@ -469,11 +473,18 @@ def submit_pending_jobs(dry_run: bool = False, *, db_session: Session | None = N
     pending_jobs = db_session.scalars(pending_query).all()
     logger.info(f"Found {len(pending_jobs)} pending jobs.")
     capacities: dict[UUID, int | None] = {}
+    available_backends: dict[UUID, bool] = {}
     jobs_to_submit = []
     for job in pending_jobs:
         backend = job.workflow_run.backend
         if backend is None:
             logger.warning(f"Skipping queued job {job.id}: no compute backend is assigned.")
+            continue
+        if backend.id not in available_backends:
+            available_backends[backend.id] = is_backend_available(
+                db_session, backend, settings=settings
+            )
+        if not available_backends[backend.id]:
             continue
         if backend.id not in capacities:
             try:
@@ -492,7 +503,7 @@ def submit_pending_jobs(dry_run: bool = False, *, db_session: Session | None = N
     if len(jobs_to_submit) < len(pending_jobs):
         logger.info(
             f"Only submitting {len(jobs_to_submit)} of {len(pending_jobs)} pending jobs "
-            "due to backend capacity or missing backend assignments."
+            "due to backend health, capacity, or missing backend assignments."
         )
     for index, job in enumerate(jobs_to_submit):
         launch_id = f"launch_job_{job.id}"
@@ -586,8 +597,7 @@ def sync_completed_workflow_runs(dry_run: bool = False, *, db_session: Session |
         logger.info(f"Dry run - found {len(runs)} workflow run(s) requiring sync.")
         return
 
-    # TODO: do backend-specific health checks affect this?
-    ok_to_sync = is_seqera_available(db_session, settings=settings)
+    ok_to_sync = is_seqera_api_available(db_session, settings=settings)
     if not ok_to_sync:
         logger.warning("Skipping workflow run result sync while system status is unhealthy.")
         return
