@@ -31,7 +31,7 @@ DATA_TRANSFER_SYNC_INTERVAL = IntervalTrigger(minutes=2)
 REPO_STAGING_SYNC_INTERVAL = IntervalTrigger(minutes=2)
 # Sole source of live Seqera health probes now - submit_pending_jobs/launch_job/
 # sync_completed_workflow_runs only read the cache this job refreshes (see
-# is_seqera_available). Matched against SEQERA_HEALTH_CACHE_TTL_SECONDS so the
+# is_seqera_api_available). Matched against SEQERA_HEALTH_CACHE_TTL_SECONDS so the
 # cache stays fresh for other readers (admin dashboard, portal banner) too.
 HEALTH_CHECK_INTERVAL = IntervalTrigger(minutes=5)
 # Matches the Gadi-side push script's own cadence (runs under the

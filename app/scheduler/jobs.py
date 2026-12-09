@@ -107,8 +107,8 @@ def _as_aware_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-def is_seqera_available(db_session: Session, settings: Settings | None = None) -> bool:
-    """Gate job submission on the Seqera health status.
+def is_seqera_api_available(db_session: Session, settings: Settings | None = None) -> bool:
+    """Check shared API health independently of compute environment health.
 
     Normally reads the shared cache only - never runs a live probe itself.
     Keeping the cache fresh is the dedicated refresh_seqera_health_status
@@ -127,15 +127,42 @@ def is_seqera_available(db_session: Session, settings: Settings | None = None) -
             "local testing only, do not enable in a real environment."
         )
         return True
-    cached_status = health.get_cached_system_status(db_session)
+    cached_status = health.get_cached_system_status(db_session, scope="seqera_api")
     if cached_status is not None:
-        logger.info(f"System status is {cached_status.overall_status} (cached).")
+        logger.info(f"Seqera API status is {cached_status.overall_status} (cached).")
         return cached_status.overall_status == "healthy"
 
     logger.info("No cached Seqera health status yet; running a live probe.")
-    system_status = asyncio.run(health.get_system_status(db_session, settings=settings))
-    logger.info(f"System status is {system_status.overall_status}.")
+    system_status = asyncio.run(
+        health.get_system_status(db_session, settings=settings, scope="seqera_api")
+    )
+    logger.info(f"Seqera API status is {system_status.overall_status}.")
     return system_status.overall_status == "healthy"
+
+
+def is_backend_available(
+    db_session: Session, backend: ComputeBackend, settings: Settings | None = None
+) -> bool:
+    """Check the assigned backend's compute environment and optional agent health."""
+    if not backend.enabled:
+        return False
+    settings = settings or get_settings()
+    if settings.seqera.skip_health_gate:
+        logger.warning("Skipping health gate for backend {} (local testing only).", backend.name)
+        return True
+    try:
+        backend_status = health.get_cached_system_status(db_session, scope=backend)
+        if backend_status is None:
+            logger.info("No cached health for backend {}; running a live probe.", backend.name)
+            backend_status = asyncio.run(
+                health.get_system_status(db_session, scope=backend, settings=settings)
+            )
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not determine health for backend {}.", backend.name)
+        return False
+    logger.info("Backend {} status is {}.", backend.name, backend_status.overall_status)
+    return backend_status.overall_status == "healthy"
 
 
 @with_scheduler_db_session
@@ -169,20 +196,32 @@ def refresh_gadi_pbs_jobs(
 def refresh_seqera_health_status(
     dry_run: bool = False, *, db_session: Session | None = None
 ) -> None:
-    """Actively refresh the shared Seqera health cache on its own schedule.
+    """Refresh shared API health and each enabled backend on their own cache keys.
 
-    This is the only place that runs the live health probes - is_seqera_available
-    (used by submit_pending_jobs/launch_job/sync_completed_workflow_runs) only
-    ever reads the cache it writes, decoupling job-submission ticks from Seqera
-    probe latency entirely.
+    Submission gates normally read these caches, with live probes only on a cold cache.
     """
     db_session = require_scheduler_db_session(db_session)
     if dry_run:
         logger.info("Dry run - not probing Seqera or refreshing the health cache")
         return
     settings = get_settings()
-    status = asyncio.run(health.refresh_db_cache(db_session, settings=settings))
+    status = asyncio.run(
+        health.get_system_status(
+            db_session, settings=settings, scope="seqera_api", force_refresh=True
+        )
+    )
     logger.info(f"Refreshed Seqera health status: {status.overall_status}.")
+    backends = db_session.scalars(select(ComputeBackend).where(ComputeBackend.enabled)).all()
+    for backend in backends:
+        try:
+            asyncio.run(
+                health.get_system_status(
+                    db_session, settings=settings, scope=backend, force_refresh=True
+                )
+            )
+        except Exception:
+            db_session.rollback()
+            logger.exception("Failed to refresh health for backend {}.", backend.name)
 
 
 @with_scheduler_db_session

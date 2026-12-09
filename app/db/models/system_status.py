@@ -18,8 +18,8 @@ class SystemStatusCache(Base):
     """
     Stores current system health status in the DB, so it can be shared across
     processes. Keys identify the monitored scope: ``shared:seqera_api`` or
-    ``backend:<uuid>``. The legacy ``system_status`` key remains supported
-    until health collection switches to scoped caching.
+    ``backend:<uuid>``. System-wide status is derived from these scoped rows;
+    legacy ``system_status`` rows are no longer read by health collection.
     """
 
     __tablename__ = "system_status_cache"
