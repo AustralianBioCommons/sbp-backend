@@ -1,20 +1,25 @@
 """Database-backed cache and history for runtime system health."""
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
-from sqlalchemy import JSON, DateTime, Index, Integer, Text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ...schemas.health import SystemStatus
 from .. import Base
+
+if TYPE_CHECKING:
+    from .backends import ComputeBackend
 
 
 class SystemStatusCache(Base):
     """
     Stores current system health status in the DB, so it can be shared across
-    processes. There should be only one row in the table,
-    with all systems using a common key.
+    processes. Keys identify the monitored scope: ``shared:seqera_api`` or
+    ``backend:<uuid>``. The legacy ``system_status`` key remains supported
+    until health collection switches to scoped caching.
     """
 
     __tablename__ = "system_status_cache"
@@ -24,6 +29,10 @@ class SystemStatusCache(Base):
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    @staticmethod
+    def key_for_backend(backend_id: UUID | None = None) -> str:
+        return f"backend:{backend_id}" if backend_id is not None else "shared:seqera_api"
 
     def is_fresh(self, now: datetime) -> bool:
         expires_at = self.expires_at
@@ -46,14 +55,26 @@ class SystemStatusIncident(Base):
     first reports ``degraded``/``unhealthy``, closed when it next reports
     ``healthy``. Healthy checks are never recorded, so storage scales with the
     number of actual outages rather than with polling frequency.
+
+    backend_id is null for shared components
     """
 
     __tablename__ = "system_status_incidents"
     __table_args__ = (
         Index("ix_system_status_incidents_component_started_at", "component", "started_at"),
+        Index(
+            "ix_system_status_incidents_backend_component_started_at",
+            "backend_id",
+            "component",
+            "started_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    backend_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("compute_backend.id", ondelete="RESTRICT"), nullable=True
+    )
+    backend: Mapped[ComputeBackend | None] = relationship()
     component: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
