@@ -9,6 +9,7 @@ import respx
 from sqlalchemy import select
 
 from app.db.models import QueuedJob
+from app.schemas.backend import ComputeBackendName
 from app.schemas.workflows.interaction_screening import InteractionScreeningFormData, WispsFormData
 from app.schemas.workflows.shared import WorkflowLaunchForm, WorkflowUserDetails
 from app.services.launch_payloads import get_executor_script
@@ -151,10 +152,9 @@ def test_get_executor_script_fetches_from_url():
         "app.services.launch_payloads.fetch_workflow_config", return_value=fetched_body
     ) as mock_fetch:
         script = get_executor_script(
+            backend_name=ComputeBackendName.GADI,
             prerun_script_path="https://raw.githubusercontent.com/org/repo/main/wisps_prerun.sh",
             repo_checkout_path="/test/workflow_repos/owner-repo/abc123.git",
-            repo_url="https://github.com/test-owner/test-repo",
-            module_loads=["singularity", "nextflow"],
         )
     mock_fetch.assert_called_once_with(
         "https://raw.githubusercontent.com/org/repo/main/wisps_prerun.sh"
@@ -169,10 +169,9 @@ def test_get_executor_script_no_path_returns_header_only():
     """When prerun_script_path is None, only the env/module-load header is returned."""
     with patch("app.services.launch_payloads.fetch_workflow_config") as mock_fetch:
         script = get_executor_script(
+            backend_name=ComputeBackendName.GADI,
             prerun_script_path=None,
             repo_checkout_path="/test/workflow_repos/owner-repo/abc123.git",
-            repo_url="https://github.com/test-owner/test-repo",
-            module_loads=["singularity", "nextflow"],
         )
     mock_fetch.assert_not_called()
     assert script == (
@@ -181,7 +180,7 @@ def test_get_executor_script_no_path_returns_header_only():
         '[ -d "/test/workflow_repos/owner-repo/abc123.git/bin" ] && '
         'find "/test/workflow_repos/owner-repo/abc123.git/bin" -type f -exec chmod +x {} +\n'
         "module load singularity\n"
-        "module load nextflow\n"
+        "module load nextflow/25.10.4\n"
     )
 
 

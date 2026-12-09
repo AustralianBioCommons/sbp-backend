@@ -14,7 +14,7 @@ from ..schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, Wor
 from .cluster_utils import COLABFOLD_PROCESS_OPTIONS
 from .compute_backends import validate_backend_launch_config
 from .data_movement import DataMovement
-from .launch_payloads import DEFAULT_MODULE_LOADS, get_executor_script, send_queued_launch
+from .launch_payloads import get_executor_script, send_queued_launch
 from .proteinfold_config import (
     get_proteinfold_config_profiles,
     get_proteinfold_default_params,
@@ -120,11 +120,9 @@ async def prepare_proteinfold_workflow(
     workflow = workflow_run.workflow
     assert workflow is not None, "Queued job's workflow run has no associated workflow"
     prerun_script = get_executor_script(
+        backend_name=backend.name,
         prerun_script_path=workflow.prerun_script_path,
         repo_checkout_path=repository.location,
-        repo_url=workflow.repo_url,
-        module_loads=DEFAULT_MODULE_LOADS,
-        offline=backend.name == ComputeBackendName.GADI,
     )
     if launch_config.ref_database_dir:
         prerun_script += f"\nexport PF_DB_BASE_DIR={shlex.quote(launch_config.ref_database_dir)}\n"

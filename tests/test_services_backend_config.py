@@ -12,7 +12,8 @@ from app.services.compute_backends import (
     resolve_backend_launch_config,
     validate_backend_launch_config,
 )
-from app.services.launch_payloads import DEFAULT_MODULE_LOADS
+from app.services.launch_payloads import BACKEND_LAUNCH_CONFIG, DEFAULT_MODULE_LOADS
+from app.services.launch_payloads import BackendLaunchConfig as ExecutorScriptConfig
 from app.services.proteindj_executor import prepare_proteindj_workflow
 from app.services.proteinfold_executor import prepare_proteinfold_workflow
 from app.services.seqera_errors import WorkflowLaunchError
@@ -134,6 +135,7 @@ def test_run_backend_mismatch_rejected(test_db, backend_context):
 
 @pytest.mark.parametrize("data_mode", list(DataTransferMode))
 @pytest.mark.parametrize("name", list(ComputeBackendName))
+@pytest.mark.parametrize("override_script_config", [False, True])
 @pytest.mark.parametrize("repo_mode", list(RepositoryTransferMode))
 @pytest.mark.parametrize(
     "workflow_name, prepare",
@@ -150,12 +152,19 @@ async def test_preparation_uses_backend_config(
     tmp_path,
     monkeypatch,
     name,
+    override_script_config,
     repo_mode,
     data_mode,
     workflow_name,
     prepare,
 ):
     backend, workflow = backend_context
+    modules = ["custom/module"] if override_script_config else DEFAULT_MODULE_LOADS
+    offline = (name == ComputeBackendName.GADI) != override_script_config
+    if override_script_config:
+        monkeypatch.setitem(
+            BACKEND_LAUNCH_CONFIG, name, ExecutorScriptConfig(offline=offline, module_loads=modules)
+        )
     backend.name = name
     backend.repository_transfer = repo_mode
     backend.data_transfer = data_mode
@@ -244,10 +253,10 @@ async def test_preparation_uses_backend_config(
     assert ("clusterOptions" in payload["configText"]) == (name == ComputeBackendName.GADI)
     assert [
         line for line in payload["preRunScript"].splitlines() if line.startswith("module load ")
-    ] == [f"module load {module}" for module in DEFAULT_MODULE_LOADS]
-    assert ("NXF_OFFLINE" in payload["preRunScript"]) == (name == ComputeBackendName.GADI)
+    ] == [f"module load {module}" for module in modules]
+    assert ("NXF_OFFLINE" in payload["preRunScript"]) == offline
     assert ("NXF_ASSETS" in payload["preRunScript"]) == (
-        name == ComputeBackendName.GADI and repo_mode == RepositoryTransferMode.GLOBUS
+        offline and repo_mode == RepositoryTransferMode.GLOBUS
     )
     if workflow_name != "de-novo-design":
         assert shlex.quote("/backend/db with spaces") in payload["preRunScript"]

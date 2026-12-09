@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db.models import QueuedJob
+from app.schemas.backend import ComputeBackendName
 from app.schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, WorkflowUserDetails
 from app.services.launch_payloads import get_executor_script
 from app.services.proteinfold_config import (
@@ -525,9 +526,9 @@ def test_get_proteinfold_default_params_mode_substitution():
 
 def test_get_executor_script_loads_modules():
     script = get_executor_script(
+        backend_name=ComputeBackendName.GADI,
         prerun_script_path=None,
         repo_checkout_path="/test/workflow_repos/owner-repo/abc123.git",
-        repo_url="https://github.com/test-owner/test-repo",
     )
     assert "module load singularity" in script
     assert "module load nextflow" in script
@@ -537,10 +538,9 @@ def test_get_executor_script_loads_modules():
 
 def test_get_executor_script_omits_nxf_assets_without_repo_gadi_path():
     script = get_executor_script(
+        backend_name=ComputeBackendName.GADI,
         prerun_script_path=None,
         repo_checkout_path=None,
-        repo_url="https://github.com/test-owner/test-repo",
-        module_loads=["singularity"],
     )
     assert "export NXF_OFFLINE=true" in script
     assert "NXF_ASSETS" not in script
@@ -551,10 +551,9 @@ def test_get_executor_script_chmods_working_checkout_bin():
     """S3/Globus staging drops the execute bit, so bin/ scripts land
     non-executable on Gadi - this line restores it before the run."""
     script = get_executor_script(
+        backend_name=ComputeBackendName.GADI,
         prerun_script_path=None,
         repo_checkout_path="/test/workflow_repos/owner-repo/abc123.git",
-        repo_url="https://github.com/test-owner/test-repo",
-        module_loads=None,
     )
     assert (
         '[ -d "/test/workflow_repos/owner-repo/abc123.git/bin" ] && '

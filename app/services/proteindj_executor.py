@@ -14,7 +14,7 @@ from ..schemas.workflows.de_novo_design import ProteinDjFormData
 from ..schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, WorkflowUserDetails
 from .compute_backends import validate_backend_launch_config
 from .data_movement import DataMovement
-from .launch_payloads import DEFAULT_MODULE_LOADS, get_executor_script, send_queued_launch
+from .launch_payloads import get_executor_script, send_queued_launch
 from .proteindj_config import (
     get_proteindj_config_profiles,
     get_proteindj_default_params,
@@ -130,11 +130,9 @@ async def prepare_proteindj_workflow(  # pylint: disable=too-many-locals
     workflow = workflow_run.workflow
     assert workflow is not None, "Queued job's workflow run has no associated workflow"
     launch_payload["preRunScript"] = get_executor_script(
+        backend_name=backend.name,
         prerun_script_path=workflow.prerun_script_path,
         repo_checkout_path=repository.location,
-        repo_url=workflow.repo_url,
-        module_loads=DEFAULT_MODULE_LOADS,
-        offline=backend.name == ComputeBackendName.GADI,
     )
 
     return QueuedJob.create_for_launch(
