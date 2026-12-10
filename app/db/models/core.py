@@ -24,10 +24,15 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import INET, UUID
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
-from ...schemas.workflows.shared import TERMINAL_SEQERA_STATUSES, PipelineStatus
+from ...schemas.workflows.shared import (
+    TERMINAL_SEQERA_STATUSES,
+    PipelineStatus,
+    ResultArchiveStatus,
+)
 from .. import Base
 
 if TYPE_CHECKING:
@@ -156,6 +161,20 @@ class WorkflowRun(Base):
     credit_cost: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     seqera_final_status: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     sync_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    result_archive_status: Mapped[ResultArchiveStatus] = mapped_column(
+        SAEnum(
+            ResultArchiveStatus,
+            name="result_archive_status",
+            values_callable=lambda members: [member.value for member in members],
+            validate_strings=True,
+        ),
+        nullable=False,
+        server_default=ResultArchiveStatus.PENDING.value,
+    )
+    result_archive_s3_key: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    result_archive_timestamp: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
