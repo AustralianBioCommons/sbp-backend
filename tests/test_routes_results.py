@@ -605,7 +605,7 @@ async def download_all_client(download_all_app, download_all_run):
 
 
 @pytest.mark.asyncio
-async def test_get_result_download_all_redirects_to_stored_zip(
+async def test_get_result_download_all_returns_presigned_url(
     download_all_client, download_all_run, mock_settings, mocker
 ):
     url = "https://s3.example.test/results.zip?signature=abc%2Fdef"
@@ -613,8 +613,9 @@ async def test_get_result_download_all_redirects_to_stored_zip(
 
     response = await download_all_client.get("download-all")
 
-    assert response.status_code == 307
-    assert response.headers["location"] == url
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"url": url}
     assert response.headers["cache-control"] == "no-store"
     presign.assert_awaited_once_with(
         download_all_run.result_archive_s3_key,

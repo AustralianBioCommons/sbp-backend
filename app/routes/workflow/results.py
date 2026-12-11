@@ -9,7 +9,7 @@ from uuid import UUID
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from ...config import Settings, get_settings
@@ -237,14 +237,14 @@ async def get_result_file(
     )
 
 
-@router.get("/{run_id}/download-all", response_class=RedirectResponse)
+@router.get("/{run_id}/download-all", response_class=JSONResponse)
 async def get_result_download_all(
     run_id: str,
     current_user_id: UUID = Depends(get_current_user_id),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-) -> RedirectResponse:
-    """Redirect the run owner to the prebuilt ZIP in S3."""
+) -> JSONResponse:
+    """Return the presigned URL for the run owner's prebuilt ZIP in S3."""
     owned_run = get_owned_run_by_id(db, current_user_id, run_id)
     if not owned_run:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
@@ -277,7 +277,7 @@ async def get_result_download_all(
     except S3ServiceError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
-    return RedirectResponse(url, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"url": url}, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/{run_id}/download-prediction", response_class=StreamingResponse)
