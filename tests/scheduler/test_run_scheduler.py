@@ -1,7 +1,7 @@
 import pytest
 
 from app import run_scheduler
-from scheduler import result_archive
+from app.scheduler import result_archive
 
 
 class SchedulerStopped(Exception):

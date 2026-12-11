@@ -23,7 +23,7 @@ from app.scheduler.jobs import (  # noqa: E402
     sync_data_transfers,
     sync_workflow_repo_staging,
 )
-from scheduler.result_archive import queue_pending_result_archives
+from app.scheduler.result_archive import queue_pending_result_archives  # noqa: E402
 
 SUBMIT_INTERVAL = IntervalTrigger(minutes=5)
 STAGING_CHECK_LEAD_TIME = timedelta(seconds=30)

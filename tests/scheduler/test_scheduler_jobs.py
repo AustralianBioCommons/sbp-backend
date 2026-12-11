@@ -13,10 +13,10 @@ from pytest_mock import MockerFixture
 from app.db.models.core import AppUser
 from app.routes.dependencies import get_current_user_id
 from app.scheduler import jobs as scheduler_jobs
+from app.scheduler import result_archive
 from app.schemas.workflows.shared import ResultArchiveStatus
 from app.services.s3 import S3ServiceError
 from app.services.seqera import WorkflowLaunchResult
-from scheduler import result_archive
 from tests.datagen import (
     AppUserFactory,
     DataTransferFactory,
@@ -633,8 +633,8 @@ def test_queue_pending_result_archives_enqueues_only_eligible_runs(
         result_archive_timestamp=now,
     )
     scheduler = BackgroundScheduler()
-    mocker.patch.object(scheduler_jobs, "SCHEDULER", scheduler)
-    build = mocker.spy(scheduler_jobs, "build_result_archive")
+    mocker.patch.object(result_archive, "SCHEDULER", scheduler)
+    build = mocker.spy(result_archive, "build_result_archive")
 
     result_archive.queue_pending_result_archives(dry_run=True, db_session=test_db)
     assert scheduler.get_jobs() == []
@@ -704,7 +704,7 @@ def test_build_result_archive_retries_failed_s3_read(test_db, persistent_models,
         result_archive_timestamp=None,
     )
     upload = mocker.patch.object(
-        scheduler_jobs, "upload_result_archive", side_effect=S3ServiceError("S3 read failed")
+        result_archive, "upload_result_archive", side_effect=S3ServiceError("S3 read failed")
     )
 
     result_archive.build_result_archive(run.id, db_session=test_db)
@@ -730,7 +730,7 @@ def test_build_result_archive_does_not_publish_after_resync(test_db, persistent_
         db.commit()
         return f"{run.id}/downloads/stale.zip"
 
-    mocker.patch.object(scheduler_jobs, "upload_result_archive", side_effect=resync_during_upload)
+    mocker.patch.object(result_archive, "upload_result_archive", side_effect=resync_during_upload)
 
     result_archive.build_result_archive(run.id, db_session=test_db)
 
