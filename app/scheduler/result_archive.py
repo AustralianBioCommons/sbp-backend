@@ -14,7 +14,7 @@ from ..services.s3 import S3ConfigurationError, S3ServiceError
 from . import SCHEDULER
 from .jobs import require_scheduler_db_session, with_scheduler_db_session
 
-RESULT_ARCHIVE_BATCH_LIMIT = 5
+RESULT_ARCHIVE_BATCH_LIMIT = 20
 RESULT_ARCHIVE_RETRY_DELAY = timedelta(minutes=10)
 RESULT_ARCHIVE_BUILD_TIMEOUT = timedelta(hours=6)
 
@@ -24,6 +24,7 @@ def queue_pending_result_archives(
     dry_run: bool = False, *, db_session: Session | None = None
 ) -> None:
     """Queue a separate ZIP build for each synced run awaiting its archive."""
+    logger.info("Checking for results that need to be archived....")
     db_session = require_scheduler_db_session(db_session)
     now = datetime.now(UTC)
     if not dry_run:
@@ -62,8 +63,10 @@ def queue_pending_result_archives(
             executor="result_archives",
             kwargs={"run_id": run_id},
             max_instances=1,
-            next_run_time=now + timedelta(minutes=index + 1),
+            next_run_time=now + timedelta(seconds=index * 30),
         )
+    if run_ids:
+        logger.info(f"  Scheduled archiving for {len(run_ids)} runs.")
 
 
 def claim_result_archive(
