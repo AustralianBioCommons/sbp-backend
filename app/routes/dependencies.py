@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from datetime import UTC, datetime
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 from time import time
 from typing import cast
 from uuid import UUID, uuid4
@@ -91,16 +89,6 @@ def get_db() -> Generator[Session]:
         yield db
     finally:
         db.close()
-
-
-def get_temp_file_path() -> Generator[Path]:
-    """Keep a temporary file available until the request scope exits."""
-    with NamedTemporaryFile(delete=False) as temp_file:
-        path = Path(temp_file.name)
-    try:
-        yield path
-    finally:
-        path.unlink(missing_ok=True)
 
 
 def get_current_user_id(

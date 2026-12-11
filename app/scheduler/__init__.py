@@ -6,7 +6,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from app.db import _get_database_url
 
 JOB_STORES = {"memory": MemoryJobStore(), "db": SQLAlchemyJobStore(url=_get_database_url())}
-EXECUTORS = {"default": ThreadPoolExecutor(10)}
+EXECUTORS = {"default": ThreadPoolExecutor(10), "result_archives": ThreadPoolExecutor(2)}
 JOB_DEFAULTS = {
     "coalesce": True,
     "misfire_grace_time": 5 * 60,

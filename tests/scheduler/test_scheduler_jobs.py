@@ -1,19 +1,28 @@
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from types import SimpleNamespace
 from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
+from apscheduler.schedulers.background import BackgroundScheduler
+from botocore.response import StreamingBody
 from fastapi.security import HTTPAuthorizationCredentials
 from pytest_mock import MockerFixture
 
 from app.db.models.core import AppUser
 from app.routes.dependencies import get_current_user_id
 from app.scheduler import jobs as scheduler_jobs
+from app.scheduler import result_archive
+from app.schemas.workflows.shared import ResultArchiveStatus
+from app.services.s3 import S3ServiceError
 from app.services.seqera import WorkflowLaunchResult
 from tests.datagen import (
     AppUserFactory,
     DataTransferFactory,
     QueuedJobFactory,
+    RunOutputFactory,
+    S3ObjectFactory,
     WorkflowFactory,
     WorkflowRunFactory,
 )
@@ -586,6 +595,148 @@ def test_refresh_user_credits_does_not_double_grant_across_refresh_cycles(
     scheduler_jobs.refresh_user_credits()
     test_db.refresh(user)
     assert user.credit == scheduler_jobs.SBP_USER_CREDIT_ALLOWANCE
+
+
+def test_queue_pending_result_archives_enqueues_only_eligible_runs(
+    test_db, persistent_models, mocker
+):
+    now = datetime.now(UTC)
+    owner = AppUserFactory.create_sync()
+    pending = WorkflowRunFactory.create_sync(
+        owner=owner,
+        sync_completed_at=now,
+        result_archive_status=ResultArchiveStatus.PENDING,
+        result_archive_timestamp=None,
+    )
+    stale = WorkflowRunFactory.create_sync(
+        owner=owner,
+        sync_completed_at=now,
+        result_archive_status=ResultArchiveStatus.BUILDING,
+        result_archive_timestamp=now - result_archive.RESULT_ARCHIVE_BUILD_TIMEOUT,
+    )
+    WorkflowRunFactory.create_sync(
+        owner=owner, sync_completed_at=None, result_archive_status=ResultArchiveStatus.PENDING
+    )
+    WorkflowRunFactory.create_sync(
+        owner=owner, sync_completed_at=now, result_archive_status=ResultArchiveStatus.READY
+    )
+    WorkflowRunFactory.create_sync(
+        owner=owner,
+        sync_completed_at=now,
+        result_archive_status=ResultArchiveStatus.BUILDING,
+        result_archive_timestamp=now,
+    )
+    WorkflowRunFactory.create_sync(
+        owner=owner,
+        sync_completed_at=now,
+        result_archive_status=ResultArchiveStatus.PENDING,
+        result_archive_timestamp=now,
+    )
+    scheduler = BackgroundScheduler()
+    mocker.patch.object(result_archive, "SCHEDULER", scheduler)
+    build = mocker.spy(result_archive, "build_result_archive")
+
+    result_archive.queue_pending_result_archives(dry_run=True, db_session=test_db)
+    assert scheduler.get_jobs() == []
+    assert stale.result_archive_status == ResultArchiveStatus.BUILDING
+
+    result_archive.queue_pending_result_archives(db_session=test_db)
+    result_archive.queue_pending_result_archives(db_session=test_db)
+
+    assert {job.kwargs["run_id"] for job in scheduler.get_jobs()} == {pending.id, stale.id}
+    assert len(scheduler.get_jobs()) == 2
+    for job in scheduler.get_jobs():
+        assert job.func is build
+        assert job.executor == "result_archives"
+    assert stale.result_archive_status == ResultArchiveStatus.PENDING
+    build.assert_not_called()
+
+
+def test_build_result_archive_uploads_partial_results(test_db, persistent_models, mocker):
+    workflow = WorkflowFactory.create_sync(name="de-novo-design")
+    run = WorkflowRunFactory.create_sync(
+        owner=AppUserFactory.create_sync(),
+        workflow=workflow,
+        tool="bindcraft",
+        seqera_final_status="SUCCEEDED",
+        sync_completed_at=datetime.now(UTC),
+        result_archive_status=ResultArchiveStatus.PENDING,
+        result_archive_timestamp=None,
+    )
+    DataTransferFactory.create_sync(
+        workflow_run=run, provider="globus", direction="output", status="failed"
+    )
+    source_key = f"{run.id}/results/ranked_designs/model.pdb"
+    source = S3ObjectFactory.create_sync(object_key=source_key, uri=f"s3://test/{source_key}")
+    RunOutputFactory.create_sync(run_id=run.id, s3_object_id=source.object_key)
+    content = b"ATOM\n"
+    mocker.patch(
+        "app.services.results_utils.stream_s3_bytes",
+        return_value=StreamingBody(BytesIO(content), len(content)),
+    )
+    s3 = mocker.patch("app.services.s3.get_s3_client").return_value
+
+    def check_upload(file, bucket, key, *, ExtraArgs):
+        assert run.result_archive_status == ResultArchiveStatus.BUILDING
+        assert key.startswith(f"{run.id}/downloads/")
+        assert ExtraArgs["ContentType"] == "application/zip"
+        with ZipFile(file) as archive:
+            assert archive.namelist() == ["pdb/model.pdb"]
+            assert archive.read("pdb/model.pdb") == content
+
+    s3.upload_fileobj.side_effect = check_upload
+
+    result_archive.build_result_archive(run.id, db_session=test_db)
+    result_archive.build_result_archive(run.id, db_session=test_db)
+
+    assert run.results_sync_status == "partial"
+    assert run.result_archive_status == ResultArchiveStatus.READY
+    assert run.result_archive_s3_key == s3.upload_fileobj.call_args.args[2]
+    assert run.result_archive_timestamp == run.sync_completed_at
+    s3.upload_fileobj.assert_called_once()
+
+
+def test_build_result_archive_retries_failed_s3_read(test_db, persistent_models, mocker):
+    run = WorkflowRunFactory.create_sync(
+        owner=AppUserFactory.create_sync(),
+        sync_completed_at=datetime.now(UTC),
+        result_archive_status=ResultArchiveStatus.PENDING,
+        result_archive_timestamp=None,
+    )
+    upload = mocker.patch.object(
+        result_archive, "upload_result_archive", side_effect=S3ServiceError("S3 read failed")
+    )
+
+    result_archive.build_result_archive(run.id, db_session=test_db)
+    result_archive.build_result_archive(run.id, db_session=test_db)
+
+    assert run.result_archive_status == ResultArchiveStatus.PENDING
+    assert run.result_archive_s3_key is None
+    assert run.result_archive_timestamp is not None
+    upload.assert_awaited_once()
+
+
+def test_build_result_archive_does_not_publish_after_resync(test_db, persistent_models, mocker):
+    now = datetime.now(UTC)
+    run = WorkflowRunFactory.create_sync(
+        owner=AppUserFactory.create_sync(),
+        sync_completed_at=now - timedelta(hours=1),
+        result_archive_status=ResultArchiveStatus.PENDING,
+        result_archive_timestamp=None,
+    )
+
+    async def resync_during_upload(db, run, *, settings):
+        run.mark_results_synced(db, now)
+        db.commit()
+        return f"{run.id}/downloads/stale.zip"
+
+    mocker.patch.object(result_archive, "upload_result_archive", side_effect=resync_during_upload)
+
+    result_archive.build_result_archive(run.id, db_session=test_db)
+
+    assert run.result_archive_status == ResultArchiveStatus.PENDING
+    assert run.result_archive_s3_key is None
+    assert run.result_archive_timestamp is None
 
 
 def test_sync_data_transfers_dry_run_does_not_call_globus_transfer(

@@ -42,6 +42,15 @@ class UIStatus(StrEnum):
     STOPPED = "Stopped"
 
 
+class ResultArchiveStatus(StrEnum):
+    """Status of ZIP archive results."""
+
+    PENDING = "pending"
+    BUILDING = "building"
+    READY = "ready"
+    FAILED = "failed"
+
+
 def map_pipeline_status_to_ui(pipeline_status: str) -> str:
     """Map Seqera pipeline status to UI-friendly status."""
     status_mapping = {

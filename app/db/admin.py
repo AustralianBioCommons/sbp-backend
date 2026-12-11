@@ -261,6 +261,9 @@ class WorkflowRunAdmin(ModelView):
         "work_dir",
         "seqera_final_status",
         "sync_completed_at",
+        "result_archive_status",
+        "result_archive_s3_key",
+        "result_archive_timestamp",
         "id",
         HasMany("data_transfers", identity="data-transfer", exclude_from_detail=True),
         DataTransferLinksField(
