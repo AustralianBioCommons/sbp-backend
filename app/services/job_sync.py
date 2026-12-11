@@ -351,8 +351,7 @@ async def finalize_completed_workflow_run(
     if uses_native_data(run) and run_has_missing_required_categories(db, run):
         return outputs_synced
 
-    run.sync_completed_at = datetime.now(tz=UTC)
-    db.add(run)
+    run.mark_results_synced(db, datetime.now(tz=UTC))
     db.commit()
     return outputs_synced
 

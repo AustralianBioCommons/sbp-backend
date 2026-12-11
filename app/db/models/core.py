@@ -23,6 +23,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     text,
+    update,
 )
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import INET, UUID
@@ -217,6 +218,37 @@ class WorkflowRun(Base):
         seqera_complete = self.is_seqera_finalized()
         sync_complete = self.sync_completed_at is not None
         return seqera_complete and sync_complete
+
+    def mark_results_synced(self, session: Session, completed_at: datetime) -> None:
+        """Record the new result version and queue its archive in the same update."""
+        session.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == self.id)
+            .values(
+                sync_completed_at=completed_at,
+                result_archive_status=ResultArchiveStatus.PENDING,
+                result_archive_s3_key=None,
+                result_archive_timestamp=None,
+            )
+        )
+
+    @classmethod
+    def release_stale_result_archives(cls, session: Session, *, started_before: datetime) -> None:
+        """
+        Reset archive builds that are too old/have gone stale
+        """
+        session.execute(
+            update(cls)
+            .where(
+                cls.result_archive_status == ResultArchiveStatus.BUILDING,
+                cls.result_archive_timestamp < started_before,
+            )
+            .values(
+                result_archive_status=ResultArchiveStatus.PENDING,
+                result_archive_timestamp=None,
+            )
+            .execution_options(synchronize_session="fetch")
+        )
 
     def is_seqera_finalized(self) -> bool:
         if self.seqera_final_status is None:
