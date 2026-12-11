@@ -9,12 +9,13 @@ from uuid import UUID
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from ...config import Settings, get_settings
 from ...schemas.workflows.shared import (
     JobSettingParamsResponse,
+    ResultArchiveStatus,
     ResultDownloadsResponse,
     ResultLogsResponse,
     ResultReportResponse,
@@ -32,12 +33,11 @@ from ...services.results_utils import (
     get_result_snapshot_downloads,
     read_result_output_file,
     resolve_run_form_data,
-    write_all_results_to_zip,
 )
-from ...services.s3 import S3ConfigurationError, S3ServiceError
+from ...services.s3 import S3ConfigurationError, S3ServiceError, generate_presigned_url
 from ...services.seqera_client import get_workflow_logs_raw
 from ...services.seqera_errors import SeqeraAPIError
-from ..dependencies import get_current_user_id, get_db, get_temp_file_path
+from ..dependencies import get_current_user_id, get_db
 
 router = APIRouter(tags=["results"], dependencies=[Depends(get_current_user_id)])
 
@@ -237,30 +237,38 @@ async def get_result_file(
     )
 
 
-@router.get("/{run_id}/download-all", response_class=FileResponse)
+@router.get("/{run_id}/download-all", response_class=RedirectResponse)
 async def get_result_download_all(
     run_id: str,
     current_user_id: UUID = Depends(get_current_user_id),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    zip_path: Path = Depends(get_temp_file_path, scope="request"),
-):
+) -> RedirectResponse:
+    """Redirect the run owner to the prebuilt ZIP in S3."""
     owned_run = get_owned_run_by_id(db, current_user_id, run_id)
     if not owned_run:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
     raise_if_results_syncing_for_download(owned_run)
 
+    archive_key = owned_run.result_archive_s3_key
+    if (
+        owned_run.sync_completed_at is None
+        or owned_run.result_archive_status != ResultArchiveStatus.READY
+        or not archive_key
+        or owned_run.result_archive_timestamp != owned_run.sync_completed_at
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Result archive is unavailable"
+        )
+
     filename = f"results-{owned_run.run_name or run_id}.zip"
     try:
-        with zip_path.open("wb") as zip_file:
-            await write_all_results_to_zip(
-                zip_file=zip_file, db=db, run=owned_run, settings=settings
-            )
-        return FileResponse(
-            path=zip_path,
-            media_type="application/zip",
-            filename=filename,
-            content_disposition_type="attachment",
+        url = await generate_presigned_url(
+            archive_key,
+            expiration=300,
+            response_content_type="application/zip",
+            response_content_disposition=_format_attachment_content_disposition(filename),
+            settings=settings,
         )
     except S3ConfigurationError as exc:
         raise HTTPException(
@@ -268,6 +276,8 @@ async def get_result_download_all(
         ) from exc
     except S3ServiceError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    return RedirectResponse(url, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/{run_id}/download-prediction", response_class=StreamingResponse)
