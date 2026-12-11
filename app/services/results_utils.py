@@ -10,8 +10,10 @@ from contextlib import closing
 from dataclasses import dataclass
 from io import BytesIO, StringIO
 from shutil import copyfileobj
+from tempfile import TemporaryFile
 from typing import IO, Any, Literal, Protocol, cast, get_args
 from urllib.parse import quote
+from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from botocore.exceptions import BotoCoreError
@@ -37,6 +39,7 @@ from .s3 import (
     read_s3_bytes,
     read_s3_file,
     stream_s3_bytes,
+    upload_file_to_s3,
 )
 from .s3 import s3_uri_to_key as s3_uri_to_key
 
@@ -1408,15 +1411,8 @@ async def get_result_output_downloads(
 
 async def write_all_results_to_zip(
     zip_file: IO[bytes], db: Session, run: WorkflowRun, settings: Settings | None = None
-) -> None:
-    """
-    Get all results for a run, and write them to the file object given in zip_file.
-
-    We need to write the zip file on disk - trying to construct the zip
-    in memory led to out-of-memory errors.
-
-    Intended to return as a FileResponse.
-    """
+) -> int:
+    """Write downloadable results to a disk-backed ZIP and return the entry count."""
     settings = settings or get_settings()
     results_spec = get_output_spec(run)
     outputs = collect_classified_outputs(db, run, results_spec)
@@ -1449,6 +1445,24 @@ async def write_all_results_to_zip(
                         raise S3ServiceError(f"Failed to read file from S3: {exc}") from exc
 
             used_filenames.add(output_name)
+
+    return len(downloads)
+
+
+async def upload_result_archive(db: Session, run: WorkflowRun, settings: Settings) -> str | None:
+    """Upload the run's ZIP and return its S3 key, or None for an empty archive."""
+    with TemporaryFile(mode="w+b") as archive:
+        if not await write_all_results_to_zip(archive, db, run, settings=settings):
+            return None
+        archive.seek(0)
+        upload = await upload_file_to_s3(
+            archive,
+            filename=f"{uuid4()}.zip",
+            content_type="application/zip",
+            folder=f"{run.id}/downloads",
+            settings=settings,
+        )
+    return upload.file_key
 
 
 async def get_category_downloads_zipped(
