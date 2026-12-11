@@ -1,6 +1,7 @@
 import pytest
 
 from app import run_scheduler
+from scheduler import result_archive
 
 
 class SchedulerStopped(Exception):
@@ -47,6 +48,7 @@ def test_main_adds_expected_jobs_and_starts_scheduler(monkeypatch):
         "promote_staging_jobs",
         "submit_pending_jobs",
         "sync_completed_workflow_runs",
+        "queue_pending_result_archives",
         "sync_data_transfers",
         "sync_workflow_repo_staging",
         "refresh_gadi_pbs_jobs",
@@ -58,6 +60,7 @@ def test_main_adds_expected_jobs_and_starts_scheduler(monkeypatch):
         promote_job,
         submit_job,
         sync_job,
+        archive_queue_job,
         data_transfer_job,
         repo_staging_job,
         gadi_pbs_jobs_job,
@@ -99,6 +102,13 @@ def test_main_adds_expected_jobs_and_starts_scheduler(monkeypatch):
     assert sync_config["jobstore"] == "memory"
     assert sync_config["trigger"] is run_scheduler.SYNC_INTERVAL
 
+    archive_queue_func, archive_queue_config = archive_queue_job
+    assert archive_queue_func is result_archive.queue_pending_result_archives
+    assert archive_queue_config["kwargs"] == {"dry_run": True}
+    assert archive_queue_config["jobstore"] == "memory"
+    assert archive_queue_config["trigger"] is run_scheduler.RESULT_ARCHIVE_QUEUE_INTERVAL
+    assert archive_queue_config["max_instances"] == 1
+
     data_transfer_func, data_transfer_config = data_transfer_job
     assert data_transfer_func is run_scheduler.sync_data_transfers
     assert data_transfer_config["kwargs"] == {"dry_run": True}
@@ -127,6 +137,7 @@ def test_main_adds_expected_jobs_and_starts_scheduler(monkeypatch):
         ("add_job", "promote_staging_jobs"),
         ("add_job", "submit_pending_jobs"),
         ("add_job", "sync_completed_workflow_runs"),
+        ("add_job", "queue_pending_result_archives"),
         ("add_job", "sync_data_transfers"),
         ("add_job", "sync_workflow_repo_staging"),
         ("add_job", "refresh_gadi_pbs_jobs"),

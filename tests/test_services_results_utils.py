@@ -1808,6 +1808,7 @@ async def test_sync_workflow_outputs_links_files_to_globus_folder_transfer(
     spec = WORKFLOW_OUTPUT_SPECS["interaction-screening"]["boltz"]
     globus_transfers = spec.create_output_transfers(test_db, run)
 
+    archive_key = f"{run.id}/downloads/results.zip"
     files_by_prefix = {
         f"{run.id}/multiqc/": [f"{run.id}/multiqc/multiqc_report.html"],
         f"{run.id}/collect/": [f"{run.id}/collect/boltz_confidence_scores_full.csv"],
@@ -1817,7 +1818,7 @@ async def test_sync_workflow_outputs_links_files_to_globus_folder_transfer(
         f"{run.id}/boltz_predictions/pae/": [
             f"{run.id}/boltz_predictions/pae/pair{i}_model_0.npz" for i in range(3)
         ],
-        f"{run.id}/": [f"{run.id}/UsageReport.csv"],
+        f"{run.id}/": [f"{run.id}/UsageReport.csv", archive_key],
     }
 
     async def fake_list_s3_files(prefix: str, settings=None):
@@ -1830,6 +1831,7 @@ async def test_sync_workflow_outputs_links_files_to_globus_folder_transfer(
         keys = await sync_workflow_outputs(test_db, run, spec)
 
     assert len(keys) == 9
+    assert archive_key not in keys
     transfers = test_db.scalars(
         select(DataTransfer).where(DataTransfer.workflow_run_id == run.id)
     ).all()
