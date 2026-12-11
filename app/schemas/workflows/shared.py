@@ -44,6 +44,7 @@ class UIStatus(StrEnum):
 
 class ResultArchiveStatus(StrEnum):
     """Status of ZIP archive results."""
+
     PENDING = "pending"
     BUILDING = "building"
     READY = "ready"
