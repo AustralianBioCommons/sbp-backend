@@ -530,6 +530,7 @@ async def test_get_result_downloads_returns_syncing_status_without_s3_lookup(
     get_downloads.assert_not_awaited()
     assert result.runId == str(run.id)
     assert result.resultsSyncStatus == "syncing"
+    assert result.model_dump(mode="json")["downloadAllStatus"] == "pending"
     assert result.downloads == []
 
 
@@ -602,6 +603,24 @@ async def download_all_client(download_all_app, download_all_run):
         base_url=f"http://test/{download_all_run.id}/",
     ) as client:
         yield client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archive_status", list(ResultArchiveStatus))
+async def test_get_result_downloads_returns_download_all_status(
+    download_all_client, download_all_run, test_db, archive_status, mocker
+):
+    download_all_run.result_archive_status = archive_status
+    test_db.commit()
+    mocker.patch(
+        "app.routes.workflow.results.get_result_output_downloads",
+        return_value=ResultOutputDownloads(downloads=[], zip_categories=[]),
+    )
+
+    response = await download_all_client.get("downloads")
+
+    assert response.status_code == 200
+    assert response.json()["downloadAllStatus"] == archive_status.value
 
 
 @pytest.mark.asyncio
