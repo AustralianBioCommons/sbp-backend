@@ -195,6 +195,7 @@ async def get_result_downloads(
         resultsSyncStatus=owned_run.results_sync_status,
         downloads=result.downloads,
         zipCategories=result.zip_categories,
+        downloadAllStatus=owned_run.result_archive_status,
     )
 
 

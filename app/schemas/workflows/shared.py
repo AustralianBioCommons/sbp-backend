@@ -364,6 +364,7 @@ class ResultDownloadsResponse(BaseModel):
 
     runId: str
     resultsSyncStatus: str = "ready"
+    downloadAllStatus: ResultArchiveStatus = ResultArchiveStatus.PENDING
     downloads: list[ResultDownloadItem] = Field(default_factory=list)
     # Categories bundled as a single zip instead of listed individually
     zipCategories: list[str] = Field(default_factory=list)
