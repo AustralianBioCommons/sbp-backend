@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
-from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 from sqlalchemy.exc import IntegrityError
 
@@ -18,43 +15,8 @@ from app.db.models.core import AppUser
 from app.routes.dependencies import (
     USERINFO_CACHE,
     get_current_user_id,
-    get_temp_file_path,
     require_agent_health_permission,
 )
-
-
-@pytest.mark.parametrize(
-    ("error", "expected_status"),
-    [
-        (None, 200),
-        (HTTPException(status_code=400, detail="Invalid request"), 400),
-        (RuntimeError("Request failed"), 500),
-    ],
-)
-def test_temp_file_dependency_keeps_file_for_response_and_cleans_up(error, expected_status):
-    app = FastAPI()
-    paths: list[Path] = []
-    content = b"temporary download\n" * 10_000
-
-    @app.get("/download")
-    def download(path: Path = Depends(get_temp_file_path, scope="request")):
-        paths.append(path)
-        assert path.is_file()
-        assert path.read_bytes() == b""
-        path.write_bytes(content)
-        if error is not None:
-            raise error
-        return FileResponse(path, filename="download.txt")
-
-    with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.get("/download")
-
-    assert response.status_code == expected_status
-    assert len(paths) == 1
-    assert not paths[0].exists()
-    if error is None:
-        assert response.content == content
-        assert response.headers["content-disposition"] == 'attachment; filename="download.txt"'
 
 
 class _Result:

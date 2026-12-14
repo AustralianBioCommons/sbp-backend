@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
-
-import httpx
 import pytest
 
 from app.services.seqera_client import (
@@ -20,20 +17,9 @@ from app.services.seqera_errors import SeqeraAPIError
 
 
 @pytest.mark.asyncio
-async def test_seqera_client_post_uses_default_headers(mock_settings):
+async def test_seqera_client_post_uses_default_headers(mock_settings, respx_mock):
     mock_settings.seqera.access_token = "token"
-    ok = AsyncMock(spec=httpx.Response)
-
-    client = SeqeraClient(settings=mock_settings)
-
-    with patch("httpx.AsyncClient.post", return_value=ok) as mock_post:
-        response = await client.post(
-            "/workflow/launch",
-            payload={"launch": {"runName": "test"}},
-        )
-
-    assert response is ok
-    mock_post.assert_awaited_once_with(
+    launch = respx_mock.post(
         "https://api.seqera.test/workflow/launch",
         headers={
             "Authorization": "Bearer token",
@@ -41,24 +27,22 @@ async def test_seqera_client_post_uses_default_headers(mock_settings):
             "Content-Type": "application/json",
         },
         json={"launch": {"runName": "test"}},
+    ).respond(200, json={"workflowId": "wf-1"})
+
+    client = SeqeraClient(settings=mock_settings)
+    response = await client.post(
+        "/workflow/launch",
+        payload={"launch": {"runName": "test"}},
     )
+
+    assert response.json() == {"workflowId": "wf-1"}
+    assert launch.call_count == 1
 
 
 @pytest.mark.asyncio
-async def test_seqera_client_post_headers_override_defaults(mock_settings):
+async def test_seqera_client_post_headers_override_defaults(mock_settings, respx_mock):
     mock_settings.seqera.access_token = "token"
-    ok = AsyncMock(spec=httpx.Response)
-
-    client = SeqeraClient(settings=mock_settings)
-
-    with patch("httpx.AsyncClient.post", return_value=ok) as mock_post:
-        await client.post(
-            "/workflow/launch",
-            headers={"Accept": "application/vnd.seqera+json"},
-            payload={"launch": {}},
-        )
-
-    mock_post.assert_awaited_once_with(
+    launch = respx_mock.post(
         "https://api.seqera.test/workflow/launch",
         headers={
             "Authorization": "Bearer token",
@@ -66,112 +50,105 @@ async def test_seqera_client_post_headers_override_defaults(mock_settings):
             "Content-Type": "application/json",
         },
         json={"launch": {}},
+    ).respond(200)
+
+    client = SeqeraClient(settings=mock_settings)
+    await client.post(
+        "/workflow/launch",
+        headers={"Accept": "application/vnd.seqera+json"},
+        payload={"launch": {}},
     )
+
+    assert launch.call_count == 1
 
 
 @pytest.mark.asyncio
-async def test_describe_and_list_success(mock_settings):
+async def test_describe_and_list_success(mock_settings, respx_mock):
     mock_settings.seqera.api_url = "https://api.seqera.test"
     mock_settings.seqera.access_token = "token"
 
-    ok = AsyncMock(spec=httpx.Response)
-    ok.is_error = False
-    ok.json.return_value = {"ok": True}
+    respx_mock.get("https://api.seqera.test/workflow").respond(200, json={"workflows": []})
+    respx_mock.get("https://api.seqera.test/workflow/wf-1").respond(
+        200, json={"workflow": {"id": "wf-1"}}
+    )
+    respx_mock.get("https://api.seqera.test/workflow/wf-1/log").respond(200, json={"entries": []})
 
-    with patch("httpx.AsyncClient.get", return_value=ok):
-        assert await list_workflows_raw(settings=mock_settings) == {"ok": True}
-        assert await describe_workflow_raw("wf-1", settings=mock_settings) == {"ok": True}
-        assert await get_workflow_logs_raw("wf-1", settings=mock_settings) == {"ok": True}
+    assert await list_workflows_raw(settings=mock_settings) == {"workflows": []}
+    assert await describe_workflow_raw("wf-1", settings=mock_settings) == {
+        "workflow": {"id": "wf-1"}
+    }
+    assert await get_workflow_logs_raw("wf-1", settings=mock_settings) == {"entries": []}
 
 
 @pytest.mark.asyncio
-async def test_list_workflows_raw_passes_max_and_search_params(mock_settings):
+async def test_list_workflows_raw_passes_max_and_search_params(mock_settings, respx_mock):
     mock_settings.seqera.api_url = "https://api.seqera.test"
     mock_settings.seqera.access_token = "token"
     mock_settings.seqera.work_space = "ws-1"
 
-    ok = AsyncMock(spec=httpx.Response)
-    ok.is_error = False
-    ok.json.return_value = {"workflows": []}
+    workflows = respx_mock.get(
+        "https://api.seqera.test/workflow",
+        params__eq={"workspaceId": "ws-1", "search": "status:RUNNING", "max": "100"},
+        headers={"Authorization": "Bearer token", "Accept": "application/json"},
+    ).respond(200, json={"workflows": []})
 
-    with patch("httpx.AsyncClient.get", return_value=ok) as mock_get:
-        result = await list_workflows_raw(
-            search_query="status:RUNNING", max_results=100, settings=mock_settings
-        )
+    result = await list_workflows_raw(
+        search_query="status:RUNNING", max_results=100, settings=mock_settings
+    )
 
     assert result == {"workflows": []}
-    mock_get.assert_awaited_once_with(
-        "https://api.seqera.test/workflow",
-        params={"workspaceId": "ws-1", "search": "status:RUNNING", "max": "100"},
-        headers={"Authorization": "Bearer token", "Accept": "application/json"},
-    )
+    assert workflows.call_count == 1
 
 
 @pytest.mark.asyncio
-async def test_list_workflows_raw_uses_settings_workspace_when_not_given(mock_settings):
+async def test_list_workflows_raw_uses_settings_workspace_when_not_given(mock_settings, respx_mock):
     mock_settings.seqera.api_url = "https://api.seqera.test"
     mock_settings.seqera.access_token = "token"
     mock_settings.seqera.work_space = "ws-default"
 
-    ok = AsyncMock(spec=httpx.Response)
-    ok.is_error = False
-    ok.json.return_value = {"workflows": []}
-
-    with patch("httpx.AsyncClient.get", return_value=ok) as mock_get:
-        await list_workflows_raw(settings=mock_settings)
-
-    mock_get.assert_awaited_once_with(
+    workflows = respx_mock.get(
         "https://api.seqera.test/workflow",
-        params={"workspaceId": "ws-default"},
+        params__eq={"workspaceId": "ws-default"},
         headers={"Authorization": "Bearer token", "Accept": "application/json"},
-    )
+    ).respond(200, json={"workflows": []})
+
+    await list_workflows_raw(settings=mock_settings)
+
+    assert workflows.call_count == 1
 
 
 @pytest.mark.asyncio
-async def test_cancel_and_delete_paths(mock_settings):
+async def test_cancel_and_delete_paths(mock_settings, respx_mock):
     mock_settings.seqera.api_url = "https://api.seqera.test"
     mock_settings.seqera.access_token = "token"
 
-    ok = AsyncMock(spec=httpx.Response)
-    ok.is_error = False
+    cancel = respx_mock.post("https://api.seqera.test/workflow/wf-1/cancel").respond(200)
+    delete = respx_mock.delete("https://api.seqera.test/workflow/wf-1").respond(404, text="missing")
+    batch_delete = respx_mock.post(
+        "https://api.seqera.test/workflow/delete", json={"workflowIds": ["wf-1", "wf-2"]}
+    ).respond(200)
 
-    with patch("httpx.AsyncClient.post", return_value=ok) as mock_post:
+    await cancel_workflow_raw("wf-1", settings=mock_settings)
+    await delete_workflow_raw("wf-1", settings=mock_settings)
+    await delete_workflows_raw(["wf-1", "wf-2"], settings=mock_settings)
+
+    assert cancel.call_count == delete.call_count == batch_delete.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_and_delete_errors(mock_settings, respx_mock):
+    mock_settings.seqera.api_url = "https://api.seqera.test"
+    mock_settings.seqera.access_token = "token"
+
+    respx_mock.post("https://api.seqera.test/workflow/wf-1/cancel").respond(500, text="err")
+    respx_mock.delete("https://api.seqera.test/workflow/wf-1").respond(500, text="err")
+    respx_mock.post("https://api.seqera.test/workflow/delete").respond(500, text="err")
+
+    with pytest.raises(SeqeraAPIError):
         await cancel_workflow_raw("wf-1", settings=mock_settings)
-        assert mock_post.call_count == 1
 
-    not_found = AsyncMock(spec=httpx.Response)
-    not_found.status_code = 404
-    not_found.is_error = True
-    not_found.text = "missing"
-
-    with patch("httpx.AsyncClient.delete", return_value=not_found):
+    with pytest.raises(SeqeraAPIError):
         await delete_workflow_raw("wf-1", settings=mock_settings)
 
-    ok_post = AsyncMock(spec=httpx.Response)
-    ok_post.is_error = False
-
-    with patch("httpx.AsyncClient.post", return_value=ok_post):
-        await delete_workflows_raw(["wf-1", "wf-2"], settings=mock_settings)
-
-
-@pytest.mark.asyncio
-async def test_cancel_and_delete_errors(mock_settings):
-    mock_settings.seqera.api_url = "https://api.seqera.test"
-    mock_settings.seqera.access_token = "token"
-
-    err = AsyncMock(spec=httpx.Response)
-    err.is_error = True
-    err.status_code = 500
-    err.text = "err"
-
-    with patch("httpx.AsyncClient.post", return_value=err):
-        with pytest.raises(SeqeraAPIError):
-            await cancel_workflow_raw("wf-1", settings=mock_settings)
-
-    with patch("httpx.AsyncClient.delete", return_value=err):
-        with pytest.raises(SeqeraAPIError):
-            await delete_workflow_raw("wf-1", settings=mock_settings)
-
-    with patch("httpx.AsyncClient.post", return_value=err):
-        with pytest.raises(SeqeraAPIError):
-            await delete_workflows_raw(["wf-1"], settings=mock_settings)
+    with pytest.raises(SeqeraAPIError):
+        await delete_workflows_raw(["wf-1"], settings=mock_settings)

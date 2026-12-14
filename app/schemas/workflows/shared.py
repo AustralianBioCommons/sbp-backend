@@ -42,6 +42,15 @@ class UIStatus(StrEnum):
     STOPPED = "Stopped"
 
 
+class ResultArchiveStatus(StrEnum):
+    """Status of ZIP archive results."""
+
+    PENDING = "pending"
+    BUILDING = "building"
+    READY = "ready"
+    FAILED = "failed"
+
+
 def map_pipeline_status_to_ui(pipeline_status: str) -> str:
     """Map Seqera pipeline status to UI-friendly status."""
     status_mapping = {
@@ -355,6 +364,7 @@ class ResultDownloadsResponse(BaseModel):
 
     runId: str
     resultsSyncStatus: str = "ready"
+    downloadAllStatus: ResultArchiveStatus = ResultArchiveStatus.PENDING
     downloads: list[ResultDownloadItem] = Field(default_factory=list)
     # Categories bundled as a single zip instead of listed individually
     zipCategories: list[str] = Field(default_factory=list)

@@ -13,7 +13,27 @@ from .models.core import Workflow
 # mypy: ignore-errors
 
 
-class ComputeBackendAdmin(ModelView):
+class NullableFieldsModelView(ModelView):
+    """Store blank optional text fields as SQL NULL on create and edit."""
+
+    _NULLABLE_FIELDS: tuple[str, ...] = ()
+
+    def _nullify_empty_fields(self, obj: Any) -> None:
+        for field in self._NULLABLE_FIELDS:
+            value = getattr(obj, field, None)
+            if isinstance(value, str) and not value.strip():
+                setattr(obj, field, None)
+
+    async def before_create(self, request: Request, data: dict[str, Any], obj: Any) -> None:
+        self._nullify_empty_fields(obj)
+
+    async def before_edit(self, request: Request, data: dict[str, Any], obj: Any) -> None:
+        self._nullify_empty_fields(obj)
+
+
+class ComputeBackendAdmin(NullableFieldsModelView):
+    _NULLABLE_FIELDS = ("label", "project_id")
+
     fields = [
         "name",
         "label",
@@ -47,7 +67,9 @@ class ComputeBackendAdmin(ModelView):
         return f"<span>{escape(obj.name)}</span>"
 
 
-class BackendWorkflowSettingsAdmin(ModelView):
+class BackendWorkflowSettingsAdmin(NullableFieldsModelView):
+    _NULLABLE_FIELDS = ("config_path", "ref_database_dir")
+
     fields = [
         "id",
         HasOne("compute_backend", identity="compute-backend"),
