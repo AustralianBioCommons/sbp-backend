@@ -14,13 +14,13 @@ import logging
 import os
 import secrets
 from datetime import UTC, datetime
-from html import escape
 from time import time
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
+from markupsafe import escape
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy import inspect as sqla_inspect
 from sqlalchemy.orm import Session, joinedload
@@ -188,11 +188,12 @@ class WorkflowAdmin(NullableFieldsModelView):
     )
 
     async def repr(self, obj: Any, request: Request) -> str:
-        return f"{obj.name}"
+        label = f"{obj.name}: {obj.tool}" if obj.tool else obj.name
+        # The relationship column inserts the label into HTML.
+        return escape(label)
 
     async def select2_result(self, obj: Any, request: Request) -> str:
-        label = f"{obj.name}: {obj.tool}" if obj.tool else obj.name
-        return f"<span>{escape(label)}</span>"
+        return f"<span>{await self.repr(obj, request)}</span>"
 
 
 class NciServiceUnitsField(FloatField):
