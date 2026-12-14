@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.0](https://github.com/AustralianBioCommons/sbp-backend/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* add result archive to workflow run db ([748e738](https://github.com/AustralianBioCommons/sbp-backend/commit/748e738531e1f8207f3a8b6d0b59e2fc57dbf221))
+* scheduled job to create result archives ([ee407b0](https://github.com/AustralianBioCommons/sbp-backend/commit/ee407b0c6bae1c89aa5d8fc0621b77017a189ff3))
+* use new ComputeBackend models for workflow launch (SBP-722) ([b21b044](https://github.com/AustralianBioCommons/sbp-backend/commit/b21b0443d5a746f1acceffdddec40189b109d0b4))
+
+
+### Bug Fixes
+
+* fix imports in tests ([e3fa108](https://github.com/AustralianBioCommons/sbp-backend/commit/e3fa1083f10f490ab984cad418bdb6c5347c1ad3))
+* report download-all status to the frontend (BPB-45) ([469ab0a](https://github.com/AustralianBioCommons/sbp-backend/commit/469ab0a332470ca2ce5978642b3872b5ccada011))
+* report downloadAll status in downloads endpoint ([2d29842](https://github.com/AustralianBioCommons/sbp-backend/commit/2d29842811df4490969b09737dbc056f54261c6b))
+* return a JSON response with the URL instead of redirect, avoids CORS issues ([cc45f27](https://github.com/AustralianBioCommons/sbp-backend/commit/cc45f27357b931a9f9487cbf9e8ab11534d51a13))
+* rework download-all to use a preconstructed zip (BPB-45) ([0ba0a08](https://github.com/AustralianBioCommons/sbp-backend/commit/0ba0a08b55bd9f08640c9af3ec08925ae1a1f02a))
+* set empty fields to null when editing in admin (SBP-722) ([#230](https://github.com/AustralianBioCommons/sbp-backend/issues/230)) ([b287ba9](https://github.com/AustralianBioCommons/sbp-backend/commit/b287ba9107d3e71a8b5339ae587eb70027a5c7b5))
+* set empty fields to null when editing in admin (SBP-722) ([#230](https://github.com/AustralianBioCommons/sbp-backend/issues/230)) ([dfa5831](https://github.com/AustralianBioCommons/sbp-backend/commit/dfa583161b51054a0dff7adf02196001c7dd7e54))
+* sqlalchemy has to stay pinned to 2.0 for now ([2d2992b](https://github.com/AustralianBioCommons/sbp-backend/commit/2d2992b00285d93f4b388c4106edcf00a393d631))
+* tweaks to archive queue limits + delay, better logging ([aa78db1](https://github.com/AustralianBioCommons/sbp-backend/commit/aa78db118fc89a200c2af9c82e16673caf9c4220))
+* tweaks to archive queue limits + delay, better logging ([72c3408](https://github.com/AustralianBioCommons/sbp-backend/commit/72c340813ef34c791c25224d213ad39881d6e705))
+
 ## [0.2.0](https://github.com/AustralianBioCommons/sbp-backend/compare/v0.1.2...v0.2.0) (2026-12-07)
 
 
