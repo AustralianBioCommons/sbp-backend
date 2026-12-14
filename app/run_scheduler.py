@@ -23,11 +23,13 @@ from app.scheduler.jobs import (  # noqa: E402
     sync_data_transfers,
     sync_workflow_repo_staging,
 )
+from app.scheduler.result_archive import queue_pending_result_archives  # noqa: E402
 
 SUBMIT_INTERVAL = IntervalTrigger(minutes=5)
 STAGING_CHECK_LEAD_TIME = timedelta(seconds=30)
 SYNC_INTERVAL = IntervalTrigger(minutes=10)
 DATA_TRANSFER_SYNC_INTERVAL = IntervalTrigger(minutes=2)
+RESULT_ARCHIVE_QUEUE_INTERVAL = IntervalTrigger(minutes=10)
 REPO_STAGING_SYNC_INTERVAL = IntervalTrigger(minutes=2)
 # Sole source of live Seqera health probes now - submit_pending_jobs/launch_job/
 # sync_completed_workflow_runs only read the cache this job refreshes (see
@@ -91,6 +93,20 @@ def main(dry_run: bool = False):
             trigger=SYNC_INTERVAL,
             next_run_time=datetime.now(tz=UTC) + timedelta(minutes=2),
             id="sync_completed_workflow_runs",
+            misfire_grace_time=60,
+            max_instances=1,
+            replace_existing=True,
+        )
+        logger.info(
+            f"Adding queue_pending_result_archives: trigger = {RESULT_ARCHIVE_QUEUE_INTERVAL}"
+        )
+        SCHEDULER.add_job(
+            queue_pending_result_archives,
+            kwargs={"dry_run": dry_run},
+            jobstore="memory",
+            trigger=RESULT_ARCHIVE_QUEUE_INTERVAL,
+            next_run_time=datetime.now(tz=UTC) + timedelta(minutes=1),
+            id="queue_pending_result_archives",
             misfire_grace_time=60,
             max_instances=1,
             replace_existing=True,
