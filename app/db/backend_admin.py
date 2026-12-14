@@ -5,7 +5,7 @@ from starlette.requests import Request
 from starlette_admin import HasOne
 from starlette_admin.contrib.sqla import ModelView
 
-from .models.backends import ComputeBackend, BackendSelectionSettings
+from .models.backends import ComputeBackend
 from .models.core import Workflow
 
 # ModelView type annotations for fields etc. are
