@@ -36,6 +36,7 @@ from starlette_admin.contrib.sqla import Admin, ModelView
 from starlette_admin.exceptions import ActionFailed
 from starlette_admin.fields import BaseField, FloatField, HasOne, IntegerField, StringField
 
+from .models.backends import BackendSelectionSettings
 from ..auth.validator import fetch_userinfo_claims, verify_access_token_claims
 from ..config import Settings, get_settings
 from ..routes.dependencies import get_db
@@ -48,6 +49,7 @@ from .backend_admin import (
     ComputeBackendAdmin,
     NullableFieldsModelView,
     WorkflowRepoStatusAdmin,
+    BackendSelectionSettingsAdmin,
 )
 from .models import BackendWorkflowSettings, ComputeBackend, WorkflowRepoStatus, job_queue
 from .models.core import (
@@ -1315,6 +1317,11 @@ def _mount_starlette_admin(app: FastAPI, settings: Settings) -> None:
                     icon="fa fa-up-down",
                     label="Workflow Repo Status",
                 ),
+                BackendSelectionSettingsAdmin(
+                    BackendSelectionSettings,
+                    identity="backend-selection-settings",
+                    icon="fa fa-shuffle",
+                )
             ],
         )
     )

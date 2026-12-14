@@ -5,7 +5,7 @@ from starlette.requests import Request
 from starlette_admin import HasOne
 from starlette_admin.contrib.sqla import ModelView
 
-from .models.backends import ComputeBackend
+from .models.backends import ComputeBackend, BackendSelectionSettings
 from .models.core import Workflow
 
 # ModelView type annotations for fields etc. are
@@ -108,3 +108,12 @@ class WorkflowRepoStatusAdmin(ModelView):
         "compute_backend": ComputeBackend.name,
         "workflow": Workflow.name,
     }
+
+
+class BackendSelectionSettingsAdmin(NullableFieldsModelView):
+    fields = [
+        "selection_method",
+        "last_selected_id",
+        "last_selected_at",
+        "updated_at",
+    ]
