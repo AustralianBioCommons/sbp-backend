@@ -28,7 +28,10 @@ class BackendLaunchConfig(BaseModel):
 
 BACKEND_LAUNCH_CONFIG: dict[ComputeBackendName, BackendLaunchConfig] = {
     ComputeBackendName.GADI: BackendLaunchConfig(offline=True),
-    ComputeBackendName.SETONIX: BackendLaunchConfig(offline=False),
+    ComputeBackendName.SETONIX: BackendLaunchConfig(
+        offline=False,
+        module_loads=["singularity/4.3.5", "nextflow/25.10.4"],
+    ),
 }
 
 
