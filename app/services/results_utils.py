@@ -732,7 +732,7 @@ def classify_boltz_proteinfold_output(
         pdb_pattern=rf"/boltz/top_ranked_structures/{sample_id_pattern}\.(?:cif|pdb)",
         # Find across all subfolders
         stats_pattern=rf"/boltz/{sample_id_pattern}/.+\.tsv",
-        alignment_pattern=rf"/mmseqs/{sample_id_pattern}\.a3m",
+        alignment_pattern=rf"/mmseqs/(results/)?{sample_id_pattern}\.a3m",
     )
 
 
