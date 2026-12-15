@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -13,84 +14,215 @@ from app.schemas.health import (
     COMPONENT_COMPUTE_ENV,
     COMPONENT_SEQERA_API,
     COMPONENT_TOWER_AGENT,
+    ProbeResult,
+    SystemStatusAdminResponse,
 )
 from app.services import health
+from tests.datagen import ComputeBackendFactory, SystemStatusCacheFactory
 
 
 @pytest.fixture(autouse=True)
 def _agent_healthcheck_disabled_by_default(monkeypatch, mock_settings):
     """Keep these tests hermetic regardless of a developer's local .env.
 
-    The Tower Agent probe is opt-in via settings. A developer with it enabled
+    The Tower Agent probe is opt-in via backend settings. A developer with it enabled
     locally would otherwise get an unmocked probe_tower_agent() running in every
     test here.
     Tests that specifically exercise the agent probe re-enable it themselves
-    (see _install_agent_mock).
+    (see _mock_agent_probe).
     """
-    mock_settings.seqera.enable_agent_healthcheck = False
+    monkeypatch.setenv("HEALTH_TEST_ENABLE_AGENT_HEALTHCHECK", "false")
     mock_settings.aws.log_group = None
     monkeypatch.setattr(health, "get_settings", lambda: mock_settings)
+
+
+@pytest.fixture
+def health_backend(default_backend):
+    default_backend.env_prefix = "HEALTH_TEST_"
+    return default_backend
 
 
 def _component(status: health.SystemStatus, name: str) -> health.ProbeResult:
     return next(c for c in status.components if c.name == name)
 
 
-def _mock_response(monkeypatch, *, user_info, compute_env):
-    """Patch httpx.AsyncClient.get to dispatch on URL."""
-
-    async def fake_get(self, url, *args, **kwargs):  # noqa: ANN001
-        if url.endswith("/user-info"):
-            return user_info(url)
-        if "/compute-envs/" in url:
-            return compute_env(url)
-        raise AssertionError(f"unexpected URL: {url}")
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+@pytest.fixture
+def compute_env_route(respx_mock, health_backend):
+    return respx_mock.get(
+        path=f"/compute-envs/{health_backend.seqera_compute_env_id}",
+        params__eq={"workspaceId": health_backend.seqera_workspace_id},
+    )
 
 
-def _ok_user_info(url):
-    return httpx.Response(
-        200,
-        json={"user": {"id": 1, "userName": "sbp-svc", "email": "svc@example.org"}},
-        request=httpx.Request("GET", url),
+@pytest.fixture
+def user_info_route(respx_mock):
+    return respx_mock.get(path="/user-info").respond(
+        200, json={"user": {"id": 1, "userName": "sbp-svc", "email": "svc@example.org"}}
     )
 
 
 def _compute_env_with_status(state, message=None):
-    def _factory(url):
-        env: dict = {"id": "ce-1", "name": "gadi", "status": state}
-        if message is not None:
-            env["message"] = message
-        return httpx.Response(200, json={"computeEnv": env}, request=httpx.Request("GET", url))
-
-    return _factory
+    env = {"id": "ce-1", "name": "gadi", "status": state}
+    if message is not None:
+        env["message"] = message
+    return httpx.Response(200, json={"computeEnv": env})
 
 
-async def test_all_healthy(monkeypatch):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("AVAILABLE"),
+async def test_scoped_probes_use_backend_target_and_keep_incidents_independent(
+    test_db, persistent_models, monkeypatch, respx_mock, user_info_route
+):
+    backends = [
+        ComputeBackendFactory.create_sync(
+            name=name,
+            env_prefix=f"HEALTH_{name.upper()}_",
+            seqera_workspace_id=f"{name}-workspace",
+            seqera_compute_env_id=f"{name}-env",
+        )
+        for name in ("gadi", "setonix")
+    ]
+    routes = {}
+    for backend in backends:
+        monkeypatch.setenv(f"{backend.env_prefix}ENABLE_AGENT_HEALTHCHECK", "false")
+        routes[backend.id] = respx_mock.get(
+            path=f"/compute-envs/{backend.seqera_compute_env_id}",
+            params__eq={"workspaceId": backend.seqera_workspace_id},
+        ).mock(return_value=_compute_env_with_status("ERRORED"))
+
+    for backend in backends:
+        status = await health.get_system_status(test_db, scope=backend)
+        assert status.backend.id == backend.id
+        assert status.overall_status == "unhealthy"
+        assert {c.name for c in status.components} == {COMPONENT_COMPUTE_ENV}
+    api = await health.get_system_status(test_db, scope="seqera_api")
+    assert api.overall_status == "healthy"
+    assert {c.name for c in api.components} == {COMPONENT_SEQERA_API}
+    assert len(respx_mock.calls) == 3
+    # A second lookup uses the backend's own cache, without probing again.
+    await health.get_system_status(test_db, scope=backends[1])
+    assert len(respx_mock.calls) == 3
+    routes[backends[0].id].mock(return_value=_compute_env_with_status("AVAILABLE"))
+    await health.get_system_status(test_db, scope=backends[0], force_refresh=True)
+    incidents = test_db.scalars(select(SystemStatusIncident)).all()
+    assert len(incidents) == 2
+    by_backend = {incident.backend_id: incident for incident in incidents}
+    assert by_backend[backends[0].id].ended_at is not None
+    assert by_backend[backends[1].id].ended_at is None
+
+
+async def test_backend_agent_probe_uses_prefixed_enablement_and_timeout(
+    test_db, persistent_models, monkeypatch, mocker, respx_mock
+):
+    backend = ComputeBackendFactory.create_sync(name="setonix", env_prefix="HEALTH_SET_")
+    monkeypatch.setenv("HEALTH_SET_HEALTHCHECK_TIMEOUT_SECONDS", "37")
+    create, delete = _mock_agent_probe(respx_mock, monkeypatch, backend, poll_states=["AVAILABLE"])
+    poll = mocker.spy(health, "_poll_compute_env_state")
+    status = await health.get_system_status(test_db, scope=backend)
+    assert status.overall_status == "healthy"
+    serialized = health.to_admin_response(status)
+    assert isinstance(serialized, SystemStatusAdminResponse)
+    assert serialized.backend == status.backend
+    assert serialized.checkedAt == status.checked_at
+    assert {c.name for c in status.components} == {COMPONENT_COMPUTE_ENV, COMPONENT_TOWER_AGENT}
+    assert create.called and delete.called
+    assert poll.await_args.args[-1] == 37
+
+
+async def test_system_aggregate_uses_enabled_backends_and_worst_component_status(
+    test_db, persistent_models, monkeypatch, mocker
+):
+    backends = [
+        ComputeBackendFactory.create_sync(
+            name=name, enabled=True, env_prefix=f"HEALTH_{name.upper()}_"
+        )
+        for name in ("gadi", "setonix")
+    ]
+    for backend in backends:
+        monkeypatch.setenv(f"{backend.env_prefix}ENABLE_AGENT_HEALTHCHECK", "true")
+
+    async def compute(_settings, *, backend):
+        return ProbeResult(name=COMPONENT_COMPUTE_ENV, status="healthy")
+
+    async def agent(_settings, *, backend):
+        return ProbeResult(
+            name=COMPONENT_TOWER_AGENT,
+            status="unhealthy" if backend == backends[1] else "healthy",
+        )
+
+    api_probe = mocker.patch.object(
+        health,
+        "probe_seqera_api",
+        return_value=ProbeResult(name=COMPONENT_SEQERA_API, status="healthy"),
     )
-    status = await health.get_system_status(force_refresh=True)
+    compute_probe = mocker.patch.object(health, "probe_compute_env", side_effect=compute)
+    agent_probe = mocker.patch.object(health, "probe_tower_agent", side_effect=agent)
+    aggregate = await health.get_system_status(test_db)
+    assert aggregate.backend is None
+    assert aggregate.overall_status == "unhealthy"
+    assert len(aggregate.components) == 3
+    assert _component(aggregate, COMPONENT_TOWER_AGENT).status == "unhealthy"
+    assert api_probe.await_count == 1
+    assert {call.kwargs["backend"].id for call in compute_probe.await_args_list} == {
+        backend.id for backend in backends
+    }
+    assert agent_probe.await_count == 2
+    # Subsequent aggregation uses the individual caches and ignores legacy aggregate rows.
+    now = datetime.now(UTC)
+    SystemStatusCacheFactory.create_sync(
+        key="system_status",
+        payload=aggregate.model_dump(mode="json"),
+        checked_at=now,
+        updated_at=now,
+        expires_at=now + timedelta(minutes=5),
+    )
+    backends[1].enabled = False
+    test_db.commit()
+    aggregate = await health.get_system_status(test_db)
+    assert aggregate.overall_status == "healthy"
+    assert _component(aggregate, COMPONENT_TOWER_AGENT).status == "healthy"
+    assert api_probe.await_count == 1
+    assert compute_probe.await_count == 2
+    assert agent_probe.await_count == 2
+    await health.get_system_status(test_db, force_refresh=True)
+    assert api_probe.await_count == 2
+    assert compute_probe.await_count == 3
+    assert agent_probe.await_count == 3
+
+
+async def test_system_aggregate_without_enabled_backends_only_probes_api(
+    test_db, persistent_models, mocker
+):
+    ComputeBackendFactory.create_sync(name="gadi", enabled=False)
+    api = mocker.patch.object(
+        health,
+        "probe_seqera_api",
+        return_value=ProbeResult(name=COMPONENT_SEQERA_API, status="healthy"),
+    )
+    compute = mocker.patch.object(health, "probe_compute_env")
+    agent = mocker.patch.object(health, "probe_tower_agent")
+    status = await health.get_system_status(test_db)
+    assert {component.name for component in status.components} == {COMPONENT_SEQERA_API}
+    assert status.overall_status == "healthy"
+    api.assert_awaited_once()
+    compute.assert_not_called()
+    agent.assert_not_called()
+
+
+async def test_all_healthy(health_backend, compute_env_route):
+    compute_env_route.mock(return_value=_compute_env_with_status("AVAILABLE"))
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     assert status.overall_status == "healthy"
-    api = _component(status, COMPONENT_SEQERA_API)
     ce = _component(status, COMPONENT_COMPUTE_ENV)
-    assert api.status == "healthy"
-    assert api.message is None
+    assert ce.message is None
     assert ce.status == "healthy"
     assert ce.latency_ms is not None
 
 
-async def test_compute_env_errored_is_unhealthy(monkeypatch):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("ERRORED", "Gadi agent disconnected"),
+async def test_compute_env_errored_is_unhealthy(health_backend, compute_env_route):
+    compute_env_route.mock(
+        return_value=_compute_env_with_status("ERRORED", "Gadi agent disconnected")
     )
-    status = await health.get_system_status(force_refresh=True)
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     assert status.overall_status == "unhealthy"
     ce = _component(status, COMPONENT_COMPUTE_ENV)
@@ -100,38 +232,23 @@ async def test_compute_env_errored_is_unhealthy(monkeypatch):
     assert ce.detail is not None and ce.detail["computeEnv"]["status"] == "ERRORED"
 
 
-async def test_compute_env_creating_is_degraded(monkeypatch):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("CREATING"),
-    )
-    status = await health.get_system_status(force_refresh=True)
+async def test_compute_env_creating_is_degraded(health_backend, compute_env_route):
+    compute_env_route.mock(return_value=_compute_env_with_status("CREATING"))
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     assert status.overall_status == "degraded"
     assert _component(status, COMPONENT_COMPUTE_ENV).status == "degraded"
 
 
-async def test_compute_env_unknown_state_is_degraded(monkeypatch):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("SOMETHING_NEW"),
-    )
-    status = await health.get_system_status(force_refresh=True)
+async def test_compute_env_unknown_state_is_degraded(health_backend, compute_env_route):
+    compute_env_route.mock(return_value=_compute_env_with_status("SOMETHING_NEW"))
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
     assert _component(status, COMPONENT_COMPUTE_ENV).status == "degraded"
 
 
-async def test_seqera_api_non_2xx_is_unhealthy(monkeypatch):
-    def bad_user_info(url):
-        return httpx.Response(502, text="Bad Gateway", request=httpx.Request("GET", url))
-
-    _mock_response(
-        monkeypatch,
-        user_info=bad_user_info,
-        compute_env=_compute_env_with_status("AVAILABLE"),
-    )
-    status = await health.get_system_status(force_refresh=True)
+async def test_seqera_api_non_2xx_is_unhealthy(user_info_route):
+    user_info_route.respond(502, text="Bad Gateway")
+    status = await health.get_system_status(scope="seqera_api", force_refresh=True)
 
     assert status.overall_status == "unhealthy"
     api = _component(status, COMPONENT_SEQERA_API)
@@ -140,17 +257,10 @@ async def test_seqera_api_non_2xx_is_unhealthy(monkeypatch):
     assert api.detail is not None and api.detail["statusCode"] == 502
 
 
-async def test_seqera_api_token_rejected_is_unhealthy(monkeypatch):
+async def test_seqera_api_token_rejected_is_unhealthy(user_info_route):
     # An authenticated /user-info call surfaces a bad/expired token as 401/403.
-    def rejected(url):
-        return httpx.Response(401, text="Unauthorized", request=httpx.Request("GET", url))
-
-    _mock_response(
-        monkeypatch,
-        user_info=rejected,
-        compute_env=_compute_env_with_status("AVAILABLE"),
-    )
-    status = await health.get_system_status(force_refresh=True)
+    user_info_route.respond(401, text="Unauthorized")
+    status = await health.get_system_status(scope="seqera_api", force_refresh=True)
 
     api = _component(status, COMPONENT_SEQERA_API)
     assert api.status == "unhealthy"
@@ -159,76 +269,49 @@ async def test_seqera_api_token_rejected_is_unhealthy(monkeypatch):
     assert api.detail is not None and api.detail["statusCode"] == 401
 
 
-async def test_seqera_api_timeout_is_unhealthy(monkeypatch):
-    async def timeout_get(self, url, *args, **kwargs):  # noqa: ANN001
-        if url.endswith("/user-info"):
-            raise httpx.TimeoutException("timed out")
-        return _compute_env_with_status("AVAILABLE")(url)
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", timeout_get)
-    status = await health.get_system_status(force_refresh=True)
+async def test_seqera_api_timeout_is_unhealthy(user_info_route):
+    user_info_route.mock(side_effect=httpx.TimeoutException("timed out"))
+    status = await health.get_system_status(scope="seqera_api", force_refresh=True)
 
     api = _component(status, COMPONENT_SEQERA_API)
     assert api.status == "unhealthy"
     assert api.detail is not None and api.detail["error"] == "timeout"
 
 
-async def test_compute_env_read_failure_is_unhealthy(monkeypatch):
-    def bad_compute(url):
-        return httpx.Response(404, text="not found", request=httpx.Request("GET", url))
-
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=bad_compute,
-    )
-    status = await health.get_system_status(force_refresh=True)
+async def test_compute_env_read_failure_is_unhealthy(health_backend, compute_env_route):
+    compute_env_route.respond(404, text="not found")
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
     ce = _component(status, COMPONENT_COMPUTE_ENV)
     assert ce.status == "unhealthy"
     assert "404" in (ce.message or "")
-    # A 403/404 hints at a WORK_SPACE / COMPUTE_ID / token misconfiguration.
-    assert "WORK_SPACE" in (ce.message or "")
+    assert "workspace and compute environment IDs" in (ce.message or "")
 
 
-async def test_results_are_cached_in_database(monkeypatch, test_db):
-    calls = {"count": 0}
+async def test_results_are_cached_in_database(health_backend, compute_env_route, test_db):
+    compute_env_route.mock(return_value=_compute_env_with_status("AVAILABLE"))
+    first = await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
+    assert compute_env_route.call_count == 1  # only the selected backend's compute probe
 
-    async def counting_get(self, url, *args, **kwargs):  # noqa: ANN001
-        calls["count"] += 1
-        if url.endswith("/user-info"):
-            return _ok_user_info(url)
-        return _compute_env_with_status("AVAILABLE")(url)
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", counting_get)
-
-    first = await health.get_system_status(test_db, force_refresh=True)
-    after_refresh = calls["count"]
-    assert after_refresh == 2  # one probe per component
-
-    second = await health.get_system_status(test_db)  # served from DB cache
-    assert calls["count"] == after_refresh  # no new network calls
+    second = await health.get_system_status(test_db, scope=health_backend)  # served from DB cache
+    assert compute_env_route.call_count == 1  # no new network calls
     assert second.overall_status == first.overall_status
     assert second.checked_at == first.checked_at
 
 
-async def test_stale_cache_served_when_another_process_refreshes(monkeypatch, test_db):
-    async def ok_get(self, url, *args, **kwargs):  # noqa: ANN001
-        if url.endswith("/user-info"):
-            return _ok_user_info(url)
-        return _compute_env_with_status("AVAILABLE")(url)
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", ok_get)
-
-    first = await health.get_system_status(test_db, force_refresh=True)
-    row = test_db.get(SystemStatusCache, health._CACHE_KEY)
+async def test_stale_cache_served_when_another_process_refreshes(
+    health_backend, compute_env_route, monkeypatch, test_db
+):
+    compute_env_route.mock(return_value=_compute_env_with_status("AVAILABLE"))
+    first = await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
+    row = test_db.get(SystemStatusCache, SystemStatusCache.key_for_backend(health_backend.id))
     assert row is not None
     row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     test_db.add(row)
     test_db.commit()
 
-    monkeypatch.setattr(health, "_try_acquire_cache_refresh_lock", lambda db: False)
+    monkeypatch.setattr(health, "_try_acquire_cache_refresh_lock", lambda db, key: False)
 
-    stale = await health.get_system_status(test_db)
+    stale = await health.get_system_status(test_db, scope=health_backend)
     assert stale.overall_status == first.overall_status
     assert stale.checked_at == first.checked_at
 
@@ -243,24 +326,18 @@ def _incidents(db, component=None):
     return [r for r in rows if component is None or r.component == component]
 
 
-async def test_healthy_refresh_writes_no_incidents(monkeypatch, test_db):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("AVAILABLE"),
-    )
-    await health.get_system_status(test_db, force_refresh=True)
+async def test_healthy_refresh_writes_no_incidents(health_backend, compute_env_route, test_db):
+    compute_env_route.mock(return_value=_compute_env_with_status("AVAILABLE"))
+    await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
 
     assert _incidents(test_db) == []
 
 
-async def test_going_unhealthy_opens_an_incident(monkeypatch, test_db):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("ERRORED", "Gadi agent disconnected"),
+async def test_going_unhealthy_opens_an_incident(health_backend, compute_env_route, test_db):
+    compute_env_route.mock(
+        return_value=_compute_env_with_status("ERRORED", "Gadi agent disconnected")
     )
-    status = await health.get_system_status(test_db, force_refresh=True)
+    status = await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
 
     rows = _incidents(test_db, COMPONENT_COMPUTE_ENV)
     assert len(rows) == 1
@@ -270,40 +347,31 @@ async def test_going_unhealthy_opens_an_incident(monkeypatch, test_db):
     assert rows[0].started_at == status.checked_at.replace(tzinfo=None)
 
 
-async def test_recovering_to_healthy_closes_the_incident(monkeypatch, test_db):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("ERRORED"),
+async def test_recovering_to_healthy_closes_the_incident(
+    health_backend, compute_env_route, test_db
+):
+    compute_env_route.mock(
+        side_effect=[_compute_env_with_status("ERRORED"), _compute_env_with_status("AVAILABLE")]
     )
-    await health.get_system_status(test_db, force_refresh=True)
-
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("AVAILABLE"),
-    )
-    recovered = await health.get_system_status(test_db, force_refresh=True)
+    await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
+    recovered = await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
 
     rows = _incidents(test_db, COMPONENT_COMPUTE_ENV)
     assert len(rows) == 1  # closed, not duplicated
     assert rows[0].ended_at == recovered.checked_at.replace(tzinfo=None)
 
 
-async def test_staying_unhealthy_does_not_open_a_second_incident(monkeypatch, test_db):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("ERRORED", "first error"),
+async def test_staying_unhealthy_does_not_open_a_second_incident(
+    health_backend, compute_env_route, test_db
+):
+    compute_env_route.mock(
+        side_effect=[
+            _compute_env_with_status("ERRORED", "first error"),
+            _compute_env_with_status("ERRORED", "still erroring"),
+        ]
     )
-    await health.get_system_status(test_db, force_refresh=True)
-
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("ERRORED", "still erroring"),
-    )
-    await health.get_system_status(test_db, force_refresh=True)
+    await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
+    await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
 
     rows = _incidents(test_db, COMPONENT_COMPUTE_ENV)
     assert len(rows) == 1
@@ -312,20 +380,12 @@ async def test_staying_unhealthy_does_not_open_a_second_incident(monkeypatch, te
     assert rows[0].message == "Compute environment state: ERRORED (still erroring)"
 
 
-async def test_severity_change_splits_the_incident(monkeypatch, test_db):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("CREATING"),  # degraded
+async def test_severity_change_splits_the_incident(health_backend, compute_env_route, test_db):
+    compute_env_route.mock(
+        side_effect=[_compute_env_with_status("CREATING"), _compute_env_with_status("ERRORED")]
     )
-    await health.get_system_status(test_db, force_refresh=True)
-
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("ERRORED"),  # unhealthy
-    )
-    await health.get_system_status(test_db, force_refresh=True)
+    await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
+    await health.get_system_status(test_db, scope=health_backend, force_refresh=True)
 
     rows = sorted(_incidents(test_db, COMPONENT_COMPUTE_ENV), key=lambda r: r.started_at)
     assert len(rows) == 2
@@ -388,18 +448,22 @@ def test_summarize_downtime_clips_to_window():
     ]
     summary = health._summarize_downtime(incidents, since=since, until=now)
 
-    assert summary["incidentCount"] == 2
-    assert summary["downtimeSeconds"] == 10 * 60 + 5 * 60
-    assert summary["uptimePercent"] == round((3600 - 900) / 3600 * 100, 2)
+    assert summary.incidentCount == 2
+    assert summary.downtimeSeconds == 10 * 60 + 5 * 60
+    assert summary.uptimePercent == round((3600 - 900) / 3600 * 100, 2)
 
 
 def test_summarize_downtime_no_incidents_is_full_uptime():
     now = datetime.now(UTC)
     summary = health._summarize_downtime([], since=now - timedelta(hours=1), until=now)
-    assert summary == {"incidentCount": 0, "downtimeSeconds": 0.0, "uptimePercent": 100.0}
+    assert summary.model_dump() == {
+        "incidentCount": 0,
+        "downtimeSeconds": 0.0,
+        "uptimePercent": 100.0,
+    }
 
 
-def test_to_downtime_dict_groups_by_component():
+def test_to_downtime_response_groups_by_component():
     now = datetime.now(UTC)
     since = now - timedelta(hours=24)
     incidents = [
@@ -417,15 +481,15 @@ def test_to_downtime_dict_groups_by_component():
             message="still starting up",
         ),
     ]
-    result = health.to_downtime_dict(incidents, since=since, until=now, hours=24)
+    result = health.to_downtime_response(incidents, since=since, until=now, hours=24)
 
-    assert result["windowHours"] == 24
-    assert result["since"] == since
-    assert result["until"] == now
-    by_name = {c["name"]: c for c in result["components"]}
-    assert by_name[COMPONENT_SEQERA_API]["summary"]["incidentCount"] == 1
-    assert by_name[COMPONENT_SEQERA_API]["incidents"][0]["endedAt"] == since + timedelta(hours=2)
-    assert by_name[COMPONENT_COMPUTE_ENV]["incidents"][0]["message"] == "still starting up"
+    assert result.windowHours == 24
+    assert result.since == since
+    assert result.until == now
+    by_name = {c.name: c for c in result.components}
+    assert by_name[COMPONENT_SEQERA_API].summary.incidentCount == 1
+    assert by_name[COMPONENT_SEQERA_API].incidents[0].endedAt == since + timedelta(hours=2)
+    assert by_name[COMPONENT_COMPUTE_ENV].incidents[0].message == "still starting up"
 
 
 def test_overall_status_aggregation():
@@ -448,18 +512,17 @@ def test_cloudwatch_url_none_when_unset(mock_settings):
     assert health._cloudwatch_log_group_url() is None
 
 
-async def test_to_admin_dict_shape(monkeypatch):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("AVAILABLE"),
-    )
-    status = await health.get_system_status(force_refresh=True)
-    admin_dict = health.to_admin_dict(status)
+async def test_to_admin_response_shape(user_info_route):
+    status = await health.get_system_status(scope="seqera_api", force_refresh=True)
+    admin_response = health.to_admin_response(status)
     public_dict = health.to_public_dict(status)
 
-    assert set(admin_dict) == {"overallStatus", "checkedAt", "components", "cloudwatchLogGroupUrl"}
-    assert "detail" in admin_dict["components"][0]
+    assert isinstance(admin_response, SystemStatusAdminResponse)
+    assert admin_response.overallStatus == status.overall_status
+    assert admin_response.checkedAt == status.checked_at
+    assert admin_response.components[0].name == COMPONENT_SEQERA_API
+    assert admin_response.cloudwatchLogGroupUrl is None
+    assert "detail" in admin_response.model_dump()["components"][0]
     # Coarse projection must not leak raw detail.
     assert "detail" not in public_dict["components"][0]
 
@@ -476,117 +539,87 @@ _SOURCE_ENV = {
 }
 
 
-def _install_agent_mock(
-    monkeypatch,
-    *,
-    poll_states,
-    created_id="probe-ce-123",
-    create_status=200,
-    delete_status=200,
-    src_env=None,
-):
-    """Patch get/post/delete to simulate the clone->create->poll->delete cycle."""
-    health.get_settings().seqera.enable_agent_healthcheck = True
+def _mock_agent_probe(respx_mock, monkeypatch, backend, *, poll_states):
+    monkeypatch.setenv(f"{backend.env_prefix}ENABLE_AGENT_HEALTHCHECK", "true")
     monkeypatch.setattr(health, "_AGENT_PROBE_POLL_INTERVAL_SECONDS", 0)
-    source = src_env if src_env is not None else _SOURCE_ENV
-    state = {"poll_i": 0}
-    calls = {"created": False, "deleted": False, "create_body": None}
-
-    async def fake_get(self, url, *args, **kwargs):  # noqa: ANN001
-        if url.endswith("/user-info"):
-            return _ok_user_info(url)
-        if url.endswith(f"/compute-envs/{created_id}"):
-            i = min(state["poll_i"], len(poll_states) - 1)
-            state["poll_i"] += 1
-            return httpx.Response(
-                200,
-                json={"computeEnv": {"id": created_id, "status": poll_states[i]}},
-                request=httpx.Request("GET", url),
-            )
-        if "/compute-envs/" in url:  # source clone GET + compute_env probe
-            return httpx.Response(
-                200, json={"computeEnv": source}, request=httpx.Request("GET", url)
-            )
-        raise AssertionError(f"unexpected GET: {url}")
-
-    async def fake_post(self, url, *args, **kwargs):  # noqa: ANN001
-        if url.endswith("/compute-envs"):
-            calls["created"] = True
-            calls["create_body"] = kwargs.get("json")
-            if create_status >= 400:
-                return httpx.Response(
-                    create_status, text="rejected", request=httpx.Request("POST", url)
-                )
-            return httpx.Response(
-                create_status, json={"computeEnvId": created_id}, request=httpx.Request("POST", url)
-            )
-        raise AssertionError(f"unexpected POST: {url}")
-
-    async def fake_delete(self, url, *args, **kwargs):  # noqa: ANN001
-        calls["deleted"] = True
-        return httpx.Response(delete_status, request=httpx.Request("DELETE", url))
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
-    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
-    monkeypatch.setattr(httpx.AsyncClient, "delete", fake_delete)
-    return calls
-
-
-async def test_agent_probe_disabled_by_default(monkeypatch):
-    _mock_response(
-        monkeypatch,
-        user_info=_ok_user_info,
-        compute_env=_compute_env_with_status("AVAILABLE"),
+    params = {"workspaceId": backend.seqera_workspace_id}
+    created_id = "probe-ce-123"
+    created_path = f"/compute-envs/{created_id}"
+    respx_mock.get(
+        path=f"/compute-envs/{backend.seqera_compute_env_id}", params__eq=params
+    ).respond(200, json={"computeEnv": _SOURCE_ENV})
+    create = respx_mock.post(path="/compute-envs", params__eq=params).respond(
+        200, json={"computeEnvId": created_id}
     )
-    status = await health.get_system_status(force_refresh=True)
+    respx_mock.get(path=created_path, params__eq=params).mock(
+        side_effect=[
+            httpx.Response(200, json={"computeEnv": {"id": created_id, "status": state}})
+            for state in poll_states
+        ]
+    )
+    delete = respx_mock.delete(path=created_path, params__eq=params).respond(200)
+    return create, delete
+
+
+async def test_agent_probe_disabled_by_default(health_backend, compute_env_route):
+    compute_env_route.mock(return_value=_compute_env_with_status("AVAILABLE"))
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
     names = {c.name for c in status.components}
     assert COMPONENT_TOWER_AGENT not in names
-    assert names == {COMPONENT_SEQERA_API, COMPONENT_COMPUTE_ENV}
+    assert names == {COMPONENT_COMPUTE_ENV}
 
 
-async def test_agent_probe_healthy_and_cleans_up(monkeypatch):
-    calls = _install_agent_mock(monkeypatch, poll_states=["AVAILABLE"])
-    status = await health.get_system_status(force_refresh=True)
+async def test_agent_probe_healthy_and_cleans_up(health_backend, monkeypatch, respx_mock):
+    create, delete = _mock_agent_probe(
+        respx_mock, monkeypatch, health_backend, poll_states=["AVAILABLE"]
+    )
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     agent = _component(status, COMPONENT_TOWER_AGENT)
     assert agent.status == "healthy"
-    assert calls["created"] is True
-    assert calls["deleted"] is True  # throwaway env always cleaned up
+    assert create.call_count == 1
+    assert delete.call_count == 1
     # The created env cloned the source platform/config/credential.
-    ce = calls["create_body"]["computeEnv"]
+    ce = json.loads(create.calls.last.request.content)["computeEnv"]
     assert ce["platform"] == _SOURCE_ENV["platform"]
     assert ce["credentialsId"] == _SOURCE_ENV["credentialsId"]
     assert ce["name"].startswith("sbp-agent-healthcheck-")
 
 
-async def test_agent_probe_unhealthy_when_validation_fails(monkeypatch):
-    calls = _install_agent_mock(monkeypatch, poll_states=["CREATING", "ERRORED"])
-    status = await health.get_system_status(force_refresh=True)
+async def test_agent_probe_unhealthy_when_validation_fails(health_backend, monkeypatch, respx_mock):
+    _, delete = _mock_agent_probe(
+        respx_mock, monkeypatch, health_backend, poll_states=["CREATING", "ERRORED"]
+    )
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     agent = _component(status, COMPONENT_TOWER_AGENT)
     assert agent.status == "unhealthy"
     assert "ERRORED" in (agent.message or "")
     assert status.overall_status == "unhealthy"
-    assert calls["deleted"] is True  # cleaned up even on failure
+    assert delete.call_count == 1  # cleaned up even on failure
 
 
-async def test_agent_probe_create_rejected_is_unhealthy(monkeypatch):
-    calls = _install_agent_mock(monkeypatch, poll_states=["AVAILABLE"], create_status=400)
-    status = await health.get_system_status(force_refresh=True)
+@pytest.mark.respx(assert_all_called=False)
+async def test_agent_probe_create_rejected_is_unhealthy(health_backend, monkeypatch, respx_mock):
+    create, delete = _mock_agent_probe(
+        respx_mock, monkeypatch, health_backend, poll_states=["AVAILABLE"]
+    )
+    create.respond(400, text="rejected")
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     agent = _component(status, COMPONENT_TOWER_AGENT)
     assert agent.status == "unhealthy"
     assert "rejected" in (agent.message or "").lower()
     # Nothing was created, so there is nothing to delete.
-    assert calls["deleted"] is False
+    assert delete.call_count == 0
 
 
-async def test_agent_probe_timeout_is_degraded(monkeypatch):
-    health.get_settings().seqera.healthcheck_agent_timeout_seconds = 0
-    calls = _install_agent_mock(monkeypatch, poll_states=["CREATING"])
-    status = await health.get_system_status(force_refresh=True)
+async def test_agent_probe_timeout_is_degraded(health_backend, monkeypatch, respx_mock):
+    monkeypatch.setenv("HEALTH_TEST_HEALTHCHECK_TIMEOUT_SECONDS", "0")
+    _, delete = _mock_agent_probe(respx_mock, monkeypatch, health_backend, poll_states=["CREATING"])
+    status = await health.get_system_status(scope=health_backend, force_refresh=True)
 
     agent = _component(status, COMPONENT_TOWER_AGENT)
     assert agent.status == "degraded"
     assert "not confirmed" in (agent.message or "").lower()
-    assert calls["deleted"] is True
+    assert delete.call_count == 1

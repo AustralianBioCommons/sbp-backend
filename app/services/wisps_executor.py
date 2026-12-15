@@ -9,12 +9,12 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..db.models import ComputeBackend, QueuedJob, WorkflowRun
-from ..schemas.backend import BackendLaunchConfig, ComputeBackendName, RepositoryTransferMode
+from ..schemas.backend import BackendLaunchConfig, ComputeBackendName
 from ..schemas.workflows.shared import WorkflowFormData, WorkflowLaunchForm, WorkflowUserDetails
 from .cluster_utils import COLABFOLD_PROCESS_OPTIONS
 from .compute_backends import validate_backend_launch_config
 from .data_movement import DataMovement
-from .launch_payloads import DEFAULT_MODULE_LOADS, get_executor_script, send_queued_launch
+from .launch_payloads import get_executor_script, send_queued_launch
 from .seqera import WorkflowLaunchResult, params_to_yaml_text
 from .seqera_errors import WorkflowLaunchError
 from .wisps_config import (
@@ -96,11 +96,9 @@ async def prepare_wisps_workflow(
     # launch) that the pipeline splits itself, so there's no remote prerun
     # script: just load the modules the pipeline needs.
     prerun_script = get_executor_script(
+        backend_name=backend.name,
         prerun_script_path=None,
         repo_checkout_path=repository.location,
-        repo_url=workflow.repo_url,
-        module_loads=DEFAULT_MODULE_LOADS if backend.name == ComputeBackendName.GADI else [],
-        offline=repository.mode == RepositoryTransferMode.GLOBUS,
     )
     if launch_config.ref_database_dir:
         prerun_script += f"\nexport PF_DB_BASE_DIR={shlex.quote(launch_config.ref_database_dir)}\n"

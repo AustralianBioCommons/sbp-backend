@@ -283,7 +283,7 @@ class WorkflowRepoStatus(Base):
 class BackendSelectionSettings(Base):
     """
     Stores options and data for backend selection.
-    We should only need one row here, so key
+    We should only need one row here, so key is just 'selection_settings'
     """
 
     __tablename__ = "backend_selection_settings"

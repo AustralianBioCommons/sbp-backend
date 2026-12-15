@@ -15,6 +15,7 @@ from ..config import Settings, get_settings
 from ..db.models import ComputeBackend, WorkflowRepoStatus
 from ..db.models.core import AppUser, DataTransfer, WorkflowRun
 from ..db.models.job_queue import QueuedJob
+from ..db.models.system_status import SystemStatusIncident
 from ..routes.dependencies import get_db
 from ..schemas.backend import ComputeBackendName
 from ..schemas.workflows.shared import TERMINAL_SEQERA_STATUSES, WorkflowName
@@ -107,8 +108,8 @@ def _as_aware_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-def is_seqera_available(db_session: Session, settings: Settings | None = None) -> bool:
-    """Gate job submission on the Seqera health status.
+def is_seqera_api_available(db_session: Session, settings: Settings | None = None) -> bool:
+    """Check shared API health independently of compute environment health.
 
     Normally reads the shared cache only - never runs a live probe itself.
     Keeping the cache fresh is the dedicated refresh_seqera_health_status
@@ -127,15 +128,42 @@ def is_seqera_available(db_session: Session, settings: Settings | None = None) -
             "local testing only, do not enable in a real environment."
         )
         return True
-    cached_status = health.get_cached_system_status(db_session)
+    cached_status = health.get_cached_system_status(db_session, scope="seqera_api")
     if cached_status is not None:
-        logger.info(f"System status is {cached_status.overall_status} (cached).")
+        logger.info(f"Seqera API status is {cached_status.overall_status} (cached).")
         return cached_status.overall_status == "healthy"
 
     logger.info("No cached Seqera health status yet; running a live probe.")
-    system_status = asyncio.run(health.get_system_status(db_session, settings=settings))
-    logger.info(f"System status is {system_status.overall_status}.")
+    system_status = asyncio.run(
+        health.get_system_status(db_session, settings=settings, scope="seqera_api")
+    )
+    logger.info(f"Seqera API status is {system_status.overall_status}.")
     return system_status.overall_status == "healthy"
+
+
+def is_backend_available(
+    db_session: Session, backend: ComputeBackend, settings: Settings | None = None
+) -> bool:
+    """Check the assigned backend's compute environment and optional agent health."""
+    if not backend.enabled:
+        return False
+    settings = settings or get_settings()
+    if settings.seqera.skip_health_gate:
+        logger.warning("Skipping health gate for backend {} (local testing only).", backend.name)
+        return True
+    try:
+        backend_status = health.get_cached_system_status(db_session, scope=backend)
+        if backend_status is None:
+            logger.info("No cached health for backend {}; running a live probe.", backend.name)
+            backend_status = asyncio.run(
+                health.get_system_status(db_session, scope=backend, settings=settings)
+            )
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not determine health for backend {}.", backend.name)
+        return False
+    logger.info("Backend {} status is {}.", backend.name, backend_status.overall_status)
+    return backend_status.overall_status == "healthy"
 
 
 @with_scheduler_db_session
@@ -169,20 +197,36 @@ def refresh_gadi_pbs_jobs(
 def refresh_seqera_health_status(
     dry_run: bool = False, *, db_session: Session | None = None
 ) -> None:
-    """Actively refresh the shared Seqera health cache on its own schedule.
+    """Refresh shared API health and each enabled backend on their own cache keys.
 
-    This is the only place that runs the live health probes - is_seqera_available
-    (used by submit_pending_jobs/launch_job/sync_completed_workflow_runs) only
-    ever reads the cache it writes, decoupling job-submission ticks from Seqera
-    probe latency entirely.
+    Submission gates normally read these caches, with live probes only on a cold cache.
     """
     db_session = require_scheduler_db_session(db_session)
     if dry_run:
         logger.info("Dry run - not probing Seqera or refreshing the health cache")
         return
+    # Close incidents for any backends that have been disabled
+    SystemStatusIncident.close_for_disabled_backends(db_session, ended_at=datetime.now(UTC))
+    # Persist monitoring cessation even if the following API probe fails.
+    db_session.commit()
     settings = get_settings()
-    status = asyncio.run(health.refresh_db_cache(db_session, settings=settings))
+    status = asyncio.run(
+        health.get_system_status(
+            db_session, settings=settings, scope="seqera_api", force_refresh=True
+        )
+    )
     logger.info(f"Refreshed Seqera health status: {status.overall_status}.")
+    backends = db_session.scalars(select(ComputeBackend).where(ComputeBackend.enabled)).all()
+    for backend in backends:
+        try:
+            asyncio.run(
+                health.get_system_status(
+                    db_session, settings=settings, scope=backend, force_refresh=True
+                )
+            )
+        except Exception:
+            db_session.rollback()
+            logger.exception("Failed to refresh health for backend {}.", backend.name)
 
 
 @with_scheduler_db_session
@@ -208,9 +252,13 @@ def launch_job(job_id: UUID, dry_run: bool = False, *, db_session: Session | Non
         logger.info(f"Skipping job {job_id}: launch reservation is not due yet.")
         return
 
-    # TODO: need health checks for each backend implemented: need to check
-    #   the backend for the current job here.
-    ok_to_launch = is_seqera_available(db_session, settings=settings)
+    backend = job.workflow_run.backend
+    if backend is None:
+        logger.warning(f"Skipping job {job_id}: backend not recorded.")
+        return
+    ok_to_launch = is_seqera_api_available(db_session, settings=settings) and is_backend_available(
+        db_session, backend, settings=settings
+    )
     if not ok_to_launch:
         logger.warning("Skipping job launching while system status is unhealthy.")
         if not dry_run:
@@ -411,8 +459,7 @@ def submit_pending_jobs(dry_run: bool = False, *, db_session: Session | None = N
     db_session = require_scheduler_db_session(db_session)
     logger.info("Checking for pending jobs...")
     settings = get_settings()
-    # TODO: Need backend-specific health checks here instead of just a broad check
-    ok_to_launch = is_seqera_available(db_session, settings=settings)
+    ok_to_launch = is_seqera_api_available(db_session, settings=settings)
     if not ok_to_launch:
         logger.warning("Skipping pending job submission while system status is unhealthy.")
         return
@@ -430,11 +477,18 @@ def submit_pending_jobs(dry_run: bool = False, *, db_session: Session | None = N
     pending_jobs = db_session.scalars(pending_query).all()
     logger.info(f"Found {len(pending_jobs)} pending jobs.")
     capacities: dict[UUID, int | None] = {}
+    available_backends: dict[UUID, bool] = {}
     jobs_to_submit = []
     for job in pending_jobs:
         backend = job.workflow_run.backend
         if backend is None:
             logger.warning(f"Skipping queued job {job.id}: no compute backend is assigned.")
+            continue
+        if backend.id not in available_backends:
+            available_backends[backend.id] = is_backend_available(
+                db_session, backend, settings=settings
+            )
+        if not available_backends[backend.id]:
             continue
         if backend.id not in capacities:
             try:
@@ -453,7 +507,7 @@ def submit_pending_jobs(dry_run: bool = False, *, db_session: Session | None = N
     if len(jobs_to_submit) < len(pending_jobs):
         logger.info(
             f"Only submitting {len(jobs_to_submit)} of {len(pending_jobs)} pending jobs "
-            "due to backend capacity or missing backend assignments."
+            "due to backend health, capacity, or missing backend assignments."
         )
     for index, job in enumerate(jobs_to_submit):
         launch_id = f"launch_job_{job.id}"
@@ -547,8 +601,7 @@ def sync_completed_workflow_runs(dry_run: bool = False, *, db_session: Session |
         logger.info(f"Dry run - found {len(runs)} workflow run(s) requiring sync.")
         return
 
-    # TODO: do backend-specific health checks affect this?
-    ok_to_sync = is_seqera_available(db_session, settings=settings)
+    ok_to_sync = is_seqera_api_available(db_session, settings=settings)
     if not ok_to_sync:
         logger.warning("Skipping workflow run result sync while system status is unhealthy.")
         return

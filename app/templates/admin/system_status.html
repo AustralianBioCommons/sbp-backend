@@ -193,9 +193,9 @@
     seqera_api:
       "Seqera Platform is reachable and the access token is valid (authenticated /user-info probe).",
     seqera_compute_env:
-      "The configured Gadi compute environment's registered status (AVAILABLE / CREATING / ERRORED).",
+      "This backend's compute environment status (AVAILABLE / CREATING / ERRORED).",
     seqera_tower_agent:
-      "Active check that the Tower Agent on Gadi is connected and responding right now " +
+      "Active check that this backend's Tower Agent is connected and responding right now " +
       "(clones the compute env, creates a throwaway copy, then deletes it)."
   };
 
@@ -217,7 +217,7 @@
     var note = "";
     if (typeof ms === "number") {
       if (component.name === "seqera_tower_agent") {
-        if (ms >= 18000) note = " Near the 20s timeout — the agent is slow or not responding.";
+        if (ms >= 18000) note = " Long-running check; the timeout is configured per backend.";
         else if (ms >= 8000) note = " Elevated; the agent is taking a while to validate.";
         else note = " Normal range for this check (a few seconds).";
       } else {
@@ -304,6 +304,48 @@
     return parts.length ? parts.join("") : '<span class="text-muted">—</span>';
   }
 
+  function backendLabel(backend) {
+    return backend.name.charAt(0).toUpperCase() + backend.name.slice(1);
+  }
+
+  function checkedAtLabel(value) {
+    if (!value) return "—";
+    var date = new Date(value);
+    return date.toLocaleString() + " " + tzAbbrev(date);
+  }
+
+  function renderObservation(body, label, observation) {
+    var header = document.createElement("tr");
+    header.className = "table-light";
+    header.innerHTML =
+      '<td colspan="4"><div class="d-flex flex-wrap align-items-center gap-2">' +
+      "<strong>" + escapeHtml(label) + "</strong> " + badge(observation.overallStatus) +
+      '<span class="text-muted small ms-auto">Last checked: ' +
+      escapeHtml(checkedAtLabel(observation.checkedAt)) + "</span></div></td>";
+    body.appendChild(header);
+
+    var components = observation.components || [];
+    components.forEach(function (component) {
+      var tr = document.createElement("tr");
+      tr.innerHTML =
+        "<td><strong>" + escapeHtml(component.name) + "</strong>" + infoIcon(component.name) + "</td>" +
+        "<td>" + badge(component.status) + "</td>" +
+        "<td>" + latencyCell(component) + "</td>" +
+        "<td>" + detailText(component) + "</td>";
+      body.appendChild(tr);
+    });
+    if (observation.backend && !components.some(function (component) {
+      return component.name === "seqera_tower_agent";
+    })) {
+      var agentRow = document.createElement("tr");
+      agentRow.innerHTML =
+        '<td>seqera_tower_agent' + infoIcon("seqera_tower_agent") + '</td>' +
+        '<td><span class="badge bg-secondary text-white">Not monitored</span></td>' +
+        '<td>—</td><td class="text-muted">Agent monitoring is not enabled.</td>';
+      body.appendChild(agentRow);
+    }
+  }
+
   function render(data) {
     var pill = document.getElementById("overall-pill");
     pill.className = "badge " + (pillClass[data.overallStatus] || DEFAULT_PILL);
@@ -312,25 +354,20 @@
       : "Unknown";
 
     var checkedAt = document.getElementById("checked-at");
-    if (data.checkedAt) {
-      var checkedAtDate = new Date(data.checkedAt);
-      checkedAt.textContent = checkedAtDate.toLocaleString() + " " + tzAbbrev(checkedAtDate);
-    } else {
-      checkedAt.textContent = "—";
-    }
+    checkedAt.textContent = checkedAtLabel(data.checkedAt);
 
     var body = document.getElementById("components-body");
     disposeTooltips(body); // tear down tooltips on the rows we're replacing
     body.innerHTML = "";
-    (data.components || []).forEach(function (c) {
-      var tr = document.createElement("tr");
-      tr.innerHTML =
-        "<td><strong>" + escapeHtml(c.name) + "</strong>" + infoIcon(c.name) + "</td>" +
-        "<td>" + badge(c.status) + "</td>" +
-        "<td>" + latencyCell(c) + "</td>" +
-        "<td>" + detailText(c) + "</td>";
-      body.appendChild(tr);
+    if (data.shared) renderObservation(body, "Shared services", data.shared);
+    (data.backends || []).forEach(function (observation) {
+      renderObservation(body, backendLabel(observation.backend), observation);
     });
+    if (!data.backends || !data.backends.length) {
+      var emptyRow = document.createElement("tr");
+      emptyRow.innerHTML = '<td colspan="4" class="text-muted">No enabled compute backends.</td>';
+      body.appendChild(emptyRow);
+    }
     initTooltips(body); // (re)initialize tooltips on the freshly rendered rows
 
     var wrap = document.getElementById("cloudwatch-link-wrap");
@@ -597,7 +634,11 @@
 
       var nameCol = document.createElement("div");
       nameCol.className = "history-name-col";
+      var scopeLabel = component.backend
+        ? backendLabel(component.backend)
+        : component.name === "seqera_api" ? "Shared services" : "Unattributed";
       nameCol.innerHTML =
+        '<div class="text-muted small">' + escapeHtml(scopeLabel) + "</div>" +
         "<strong>" + escapeHtml(component.name) + "</strong>" + infoIcon(component.name) +
         '<div class="text-muted small text-nowrap">' +
         summary.uptimePercent + "% uptime · " + summary.incidentCount + " incident" +

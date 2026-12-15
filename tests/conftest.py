@@ -197,6 +197,8 @@ def persistent_models(test_db):
         datagen.BackendSelectionSettingsFactory,
         datagen.BackendWorkflowSettingsFactory,
         datagen.WorkflowRepoStatusFactory,
+        datagen.SystemStatusIncidentFactory,
+        datagen.SystemStatusCacheFactory,
     ]
 
     for factory in factories:

@@ -108,3 +108,12 @@ class WorkflowRepoStatusAdmin(ModelView):
         "compute_backend": ComputeBackend.name,
         "workflow": Workflow.name,
     }
+
+
+class BackendSelectionSettingsAdmin(NullableFieldsModelView):
+    fields = [
+        "selection_method",
+        "last_selected_id",
+        "last_selected_at",
+        "updated_at",
+    ]

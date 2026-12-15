@@ -10,15 +10,18 @@ from botocore.response import StreamingBody
 from fastapi.security import HTTPAuthorizationCredentials
 from pytest_mock import MockerFixture
 
+from app.db.models.backends import ComputeBackend
 from app.db.models.core import AppUser
 from app.routes.dependencies import get_current_user_id
 from app.scheduler import jobs as scheduler_jobs
 from app.scheduler import result_archive
+from app.schemas.backend import ComputeBackendName
 from app.schemas.workflows.shared import ResultArchiveStatus
 from app.services.s3 import S3ServiceError
 from app.services.seqera import WorkflowLaunchResult
 from tests.datagen import (
     AppUserFactory,
+    ComputeBackendFactory,
     DataTransferFactory,
     QueuedJobFactory,
     RunOutputFactory,
@@ -50,8 +53,12 @@ def _create_queued_job(
     next_attempt_at = next_attempt_at or datetime.now(UTC)
     user = AppUserFactory.create_sync()
     workflow = WorkflowFactory.create_sync(name=workflow_name)
+    backend = ComputeBackend.get_by_name(ComputeBackendFactory.__session__, ComputeBackendName.GADI)
+    if backend is None:
+        backend = ComputeBackendFactory.create_sync(name=ComputeBackendName.GADI, enabled=True)
     workflow_run = WorkflowRunFactory.create_sync(
         owner=user,
+        backend=backend,
         workflow=workflow,
         work_dir=f"/work/{workflow_name}-{attempts}-{uuid4()}",
         seqera_run_id=None,
@@ -116,7 +123,7 @@ def test_with_scheduler_db_session_closes_db_dependency_on_error(monkeypatch):
     assert closed == [True]
 
 
-def test_is_seqera_available_returns_health_status(test_db, monkeypatch):
+def test_is_seqera_api_available_returns_health_status(test_db, monkeypatch):
     async def _healthy_status(_db, **_kwargs):
         return SimpleNamespace(overall_status="healthy")
 
@@ -124,13 +131,13 @@ def test_is_seqera_available_returns_health_status(test_db, monkeypatch):
         return SimpleNamespace(overall_status="degraded")
 
     monkeypatch.setattr(scheduler_jobs.health, "get_system_status", _healthy_status)
-    assert scheduler_jobs.is_seqera_available(test_db) is True
+    assert scheduler_jobs.is_seqera_api_available(test_db) is True
 
     monkeypatch.setattr(scheduler_jobs.health, "get_system_status", _unhealthy_status)
-    assert scheduler_jobs.is_seqera_available(test_db) is False
+    assert scheduler_jobs.is_seqera_api_available(test_db) is False
 
 
-def test_is_seqera_available_uses_cached_status_without_probing(test_db, monkeypatch):
+def test_is_seqera_api_available_uses_cached_status_without_probing(test_db, monkeypatch):
     """A warm cache short-circuits before any live probe runs."""
 
     async def _boom(_db, **_kwargs):
@@ -140,19 +147,21 @@ def test_is_seqera_available_uses_cached_status_without_probing(test_db, monkeyp
     monkeypatch.setattr(
         scheduler_jobs.health,
         "get_cached_system_status",
-        lambda _db: SimpleNamespace(overall_status="healthy"),
+        lambda _db, **_kwargs: SimpleNamespace(overall_status="healthy"),
     )
-    assert scheduler_jobs.is_seqera_available(test_db) is True
+    assert scheduler_jobs.is_seqera_api_available(test_db) is True
 
     monkeypatch.setattr(
         scheduler_jobs.health,
         "get_cached_system_status",
-        lambda _db: SimpleNamespace(overall_status="degraded"),
+        lambda _db, **_kwargs: SimpleNamespace(overall_status="degraded"),
     )
-    assert scheduler_jobs.is_seqera_available(test_db) is False
+    assert scheduler_jobs.is_seqera_api_available(test_db) is False
 
 
-def test_is_seqera_available_skip_health_gate_bypasses_probes(test_db, mock_settings, monkeypatch):
+def test_is_seqera_api_available_skip_health_gate_bypasses_probes(
+    test_db, mock_settings, monkeypatch
+):
     """SEQERA_SKIP_HEALTH_GATE short-circuits before any Seqera probe runs -
     for local testing when Seqera/the compute env can't be reached at all."""
 
@@ -162,7 +171,7 @@ def test_is_seqera_available_skip_health_gate_bypasses_probes(test_db, mock_sett
     monkeypatch.setattr(scheduler_jobs.health, "get_system_status", _boom)
     mock_settings.seqera.skip_health_gate = True
 
-    assert scheduler_jobs.is_seqera_available(test_db, settings=mock_settings) is True
+    assert scheduler_jobs.is_seqera_api_available(test_db, settings=mock_settings) is True
 
 
 def test_refresh_seqera_health_status_dry_run_does_not_probe(test_db, monkeypatch):
@@ -181,7 +190,7 @@ def test_refresh_seqera_health_status_refreshes_the_cache(test_db, monkeypatch):
         calls.append(kwargs.get("settings"))
         return SimpleNamespace(overall_status="healthy")
 
-    monkeypatch.setattr(scheduler_jobs.health, "refresh_db_cache", _fake_refresh_db_cache)
+    monkeypatch.setattr(scheduler_jobs.health, "get_system_status", _fake_refresh_db_cache)
 
     scheduler_jobs.refresh_seqera_health_status(db_session=test_db)
 
@@ -227,7 +236,8 @@ def test_refresh_gadi_pbs_jobs_skips_absent_or_disabled_backend(
 def test_launch_job_skips_when_seqera_unavailable(test_db, persistent_models, monkeypatch):
     queued_job = _create_queued_job()
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: False)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: False)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
 
     scheduler_jobs.launch_job(queued_job.id)
 
@@ -244,7 +254,8 @@ def test_launch_job_skips_when_seqera_unavailable(test_db, persistent_models, mo
 
 def test_launch_job_ignores_missing_job(test_db, monkeypatch):
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
 
     scheduler_jobs.launch_job(uuid4())
 
@@ -260,7 +271,8 @@ def test_launch_job_ignores_job_that_is_no_longer_launching(
         return WorkflowLaunchResult(workflow_id="seqera-run-123", status="submitted")
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -282,7 +294,8 @@ def test_launch_job_ignores_launch_reservation_that_is_not_due(
         return WorkflowLaunchResult(workflow_id="seqera-run-123", status="submitted")
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -302,7 +315,8 @@ def test_launch_job_submits_successful_proteindj_job(test_db, persistent_models,
         return WorkflowLaunchResult(workflow_id="seqera-run-123", status="submitted")
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -330,7 +344,8 @@ def test_launch_job_dry_run_does_not_update_job(test_db, persistent_models, monk
         return WorkflowLaunchResult(workflow_id="seqera-run-123", status="submitted")
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id, dry_run=True)
@@ -359,7 +374,8 @@ def test_launch_job_dispatches_proteindj_for_rfdiffusion_tool(
         return WorkflowLaunchResult(workflow_id="seqera-run-rfd", status="submitted")
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -385,7 +401,8 @@ def test_launch_job_dispatches_proteindj_for_bindcraft_tool(
         return WorkflowLaunchResult(workflow_id="seqera-run-bc", status="submitted")
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -408,7 +425,8 @@ def test_launch_job_dispatches_wisps_workflows(test_db, persistent_models, monke
         return None
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_wisps_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -431,7 +449,8 @@ def test_launch_job_dispatches_proteinfold_workflows(test_db, persistent_models,
         return None
 
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteinfold_workflow", _successful_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -448,7 +467,8 @@ def test_launch_job_dispatches_proteinfold_workflows(test_db, persistent_models,
 def test_launch_job_rejects_unsupported_workflow(test_db, persistent_models, monkeypatch):
     queued_job = _create_queued_job(workflow_name="unsupported-workflow")
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
 
     with pytest.raises(ValueError, match="Unsupported workflow"):
         scheduler_jobs.launch_job(queued_job.id)
@@ -457,7 +477,8 @@ def test_launch_job_rejects_unsupported_workflow(test_db, persistent_models, mon
 def test_launch_job_dry_run_failure_does_not_update_job(test_db, persistent_models, monkeypatch):
     queued_job = _create_queued_job()
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _failing_launch)
 
     scheduler_jobs.launch_job(queued_job.id, dry_run=True)
@@ -475,7 +496,8 @@ def test_launch_job_counts_failed_attempt_and_schedules_retry(
 ):
     queued_job = _create_queued_job()
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _failing_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
@@ -499,7 +521,8 @@ def test_launch_job_counts_failed_attempt_and_schedules_retry(
 def test_launch_job_marks_failed_after_max_failed_attempts(test_db, persistent_models, monkeypatch):
     queued_job = _create_queued_job(attempts=scheduler_jobs.LAUNCH_MAX_ATTEMPTS - 1)
     monkeypatch.setattr(scheduler_jobs, "get_db", _get_db_override(test_db))
-    monkeypatch.setattr(scheduler_jobs, "is_seqera_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_seqera_api_available", lambda _db, **_kwargs: True)
+    monkeypatch.setattr(scheduler_jobs, "is_backend_available", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(scheduler_jobs, "launch_proteindj_workflow", _failing_launch)
 
     scheduler_jobs.launch_job(queued_job.id)
