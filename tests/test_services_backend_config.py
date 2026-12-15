@@ -12,7 +12,7 @@ from app.services.compute_backends import (
     resolve_backend_launch_config,
     validate_backend_launch_config,
 )
-from app.services.launch_payloads import BACKEND_LAUNCH_CONFIG, DEFAULT_MODULE_LOADS
+from app.services.launch_payloads import BACKEND_LAUNCH_CONFIG
 from app.services.launch_payloads import BackendLaunchConfig as ExecutorScriptConfig
 from app.services.proteindj_executor import prepare_proteindj_workflow
 from app.services.proteinfold_executor import prepare_proteinfold_workflow
@@ -134,7 +134,13 @@ def test_run_backend_mismatch_rejected(test_db, backend_context):
 
 
 @pytest.mark.parametrize("data_mode", list(DataTransferMode))
-@pytest.mark.parametrize("name", list(ComputeBackendName))
+@pytest.mark.parametrize(
+    "name, default_modules",
+    [
+        (ComputeBackendName.GADI, ["singularity", "nextflow/25.10.4"]),
+        (ComputeBackendName.SETONIX, ["singularity/4.3.5", "nextflow/25.10.4"]),
+    ],
+)
 @pytest.mark.parametrize("override_script_config", [False, True])
 @pytest.mark.parametrize("repo_mode", list(RepositoryTransferMode))
 @pytest.mark.parametrize(
@@ -152,6 +158,7 @@ async def test_preparation_uses_backend_config(
     tmp_path,
     monkeypatch,
     name,
+    default_modules,
     override_script_config,
     repo_mode,
     data_mode,
@@ -159,7 +166,7 @@ async def test_preparation_uses_backend_config(
     prepare,
 ):
     backend, workflow = backend_context
-    modules = ["custom/module"] if override_script_config else DEFAULT_MODULE_LOADS
+    modules = ["custom/module"] if override_script_config else default_modules
     offline = (name == ComputeBackendName.GADI) != override_script_config
     if override_script_config:
         monkeypatch.setitem(
