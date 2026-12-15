@@ -47,6 +47,8 @@ from app.db.admin import (
     mount_db_admin,
     require_admin_access,
 )
+from app.db.backend_admin import ComputeBackendAdmin
+from app.db.models import ComputeBackend
 from app.db.models.core import (
     AppUser,
     DataTransfer,
@@ -585,6 +587,7 @@ async def test_workflow_run_detail_limits_transfer_links(
         WorkflowRunAdmin(WorkflowRun),
         AppUserAdmin(AppUser),
         WorkflowAdmin(Workflow),
+        ComputeBackendAdmin(ComputeBackend, identity="compute-backend"),
         DataTransferAdmin(DataTransfer),
         QueuedJobAdmin(QueuedJob),
     ):
