@@ -254,6 +254,7 @@ class WorkflowRunAdmin(ModelView):
         "workflow_id",
         "tool",
         HasOne("owner", identity="app-user"),
+        HasOne("backend", identity="compute-backend"),
         "owner_user_id",
         "seqera_run_id",
         "run_name",

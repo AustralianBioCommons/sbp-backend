@@ -111,6 +111,7 @@ class WorkflowRepoStatusAdmin(ModelView):
 
 
 class BackendSelectionSettingsAdmin(NullableFieldsModelView):
+    _NULLABLE_FIELDS: tuple[str, ...] = ("last_selected_id", "last_selected_at", "updated_at")
     fields = [
         "selection_method",
         "last_selected_id",
